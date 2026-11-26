@@ -48,6 +48,10 @@ func newClients(cfg Config) (*clients, error) {
 }
 
 func (c *clients) request(ctx context.Context, method, endpoint, contentType string, body io.Reader, authenticate func(*http.Request)) ([]byte, int, error) {
+	return c.requestBounded(ctx, method, endpoint, contentType, body, authenticate, maxResponse)
+}
+
+func (c *clients) requestBounded(ctx context.Context, method, endpoint, contentType string, body io.Reader, authenticate func(*http.Request), limit int) ([]byte, int, error) {
 	r, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, 0, err
@@ -64,8 +68,8 @@ func (c *clients) request(ctx context.Context, method, endpoint, contentType str
 		return nil, 0, errors.New("upstream request failed")
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
-	if err != nil || len(raw) > maxResponse {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
+	if err != nil || len(raw) > limit {
 		return nil, response.StatusCode, errors.New("upstream response exceeds byte budget")
 	}
 	return raw, response.StatusCode, nil
@@ -86,6 +90,7 @@ type statementPlan struct {
 	Targets       []statementTarget `json:"targets,omitempty"`
 	Operation     string            `json:"operation,omitempty"`
 	References    []auditReference  `json:"references,omitempty"`
+	Risks         []statementRisk   `json:"risks,omitempty"`
 }
 
 type auditReference struct {
@@ -110,15 +115,24 @@ type statementTarget struct {
 }
 
 type parseFailure struct {
-	status  int
-	message string
+	status       int
+	message      string
+	line, column int
 }
 
 func (err parseFailure) Error() string { return err.message }
 
+func planningStatus(err error) int {
+	var failure parseFailure
+	if errors.As(err, &failure) {
+		return failure.status
+	}
+	return http.StatusServiceUnavailable
+}
+
 func (c *clients) parse(ctx context.Context, sql string, scope planningContext) (statementPlan, error) {
 	if strings.Contains(sql, "${") {
-		return statementPlan{}, parseFailure{422, "SQL variable substitution is managed by the platform"}
+		return statementPlan{}, parseFailure{status: 422, message: "SQL variable substitution is managed by the platform"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -131,18 +145,20 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 		r.Header.Set("X-Sql-Temp-Views", strings.Join(temps, ","))
 	})
 	if err != nil {
-		return statementPlan{}, parseFailure{503, "Spark SQL parser unavailable"}
+		return statementPlan{}, parseFailure{status: 503, message: "Spark SQL parser unavailable"}
 	}
 	switch status {
 	case 400:
-		return statementPlan{}, parseFailure{400, "Invalid Spark SQL syntax"}
+		var position struct{ Line, Column int }
+		_ = json.Unmarshal(raw, &position)
+		return statementPlan{}, parseFailure{status: 400, message: "Invalid Spark SQL syntax", line: position.Line, column: position.Column}
 	case 422:
-		return statementPlan{}, parseFailure{422, "SQL capability unavailable: " + string(raw)}
+		return statementPlan{}, parseFailure{status: 422, message: "SQL capability unavailable: " + string(raw)}
 	case 500:
-		return statementPlan{}, parseFailure{503, "Spark SQL parser failed"}
+		return statementPlan{}, parseFailure{status: 503, message: "Spark SQL parser failed"}
 	case 200:
 	default:
-		return statementPlan{}, parseFailure{503, "Spark SQL parser unavailable"}
+		return statementPlan{}, parseFailure{status: 503, message: "Spark SQL parser unavailable"}
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	kind, value, _ := strings.Cut(lines[0], "\t")
@@ -163,6 +179,14 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 		}
 		if len(fields) != 3 {
 			return statementPlan{}, errors.New("invalid parser response")
+		}
+		if fields[0] == "risk" {
+			risk := statementRisk{Kind: fields[1], Resource: fields[2]}
+			if !validRisk(risk) || len(out.Risks) != 0 {
+				return statementPlan{}, errors.New("invalid parser risk")
+			}
+			out.Risks = append(out.Risks, risk)
+			continue
 		}
 		if fields[0] == "reference" && userName.MatchString(fields[1]) && auditReferenceValue.MatchString(fields[2]) && len(out.References) < 32 {
 			out.References = append(out.References, auditReference{Kind: fields[1], Value: fields[2]})
@@ -217,7 +241,26 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 		}
 		out.Access = append(out.Access, objectAccess{Scope: fields[0], Action: fields[1], Resource: fields[2]})
 	}
+	if out.StatementType == "CallStatement" {
+		if out.Operation == "remove_orphan_files" && !c.cfg.EnableOrphanFiles {
+			return out, parseFailure{status: 422, message: "SQL capability unavailable: orphan file maintenance is disabled"}
+		}
+		if _, err := out.procedureBinding(); err != nil {
+			return statementPlan{}, err
+		}
+	}
 	return out, nil
+}
+
+func (plan statementPlan) procedureBinding() (string, error) {
+	if plan.StatementType != "CallStatement" {
+		return "-", nil
+	}
+	if plan.Kind != "metadata" || !safeName.MatchString(plan.Operation) || len(plan.Access) != 1 ||
+		plan.Access[0].Scope != "table" || !validTable(plan.Access[0].Resource) {
+		return "", errors.New("invalid Iceberg procedure binding")
+	}
+	return plan.Operation + "@" + strings.TrimPrefix(plan.Access[0].Resource, "polaris."), nil
 }
 
 type catalogSession struct {
@@ -272,6 +315,10 @@ func (s catalogSession) get(ctx context.Context, endpoint string, out any) error
 }
 
 func (s catalogSession) call(ctx context.Context, method, endpoint string, input, out any) error {
+	return s.callBounded(ctx, method, endpoint, input, out, maxResponse)
+}
+
+func (s catalogSession) callBounded(ctx context.Context, method, endpoint string, input, out any, limit int) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -280,10 +327,10 @@ func (s catalogSession) call(ctx context.Context, method, endpoint string, input
 		}
 		body = bytes.NewReader(data)
 	}
-	raw, status, err := s.client.request(ctx, method, s.client.cfg.Polaris+endpoint, "application/json", body, func(r *http.Request) {
+	raw, status, err := s.client.requestBounded(ctx, method, s.client.cfg.Polaris+endpoint, "application/json", body, func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+s.token)
 		r.Header.Set("Polaris-Realm", s.client.cfg.Realm)
-	})
+	}, limit)
 	if err != nil || status/100 != 2 || (out != nil && json.Unmarshal(raw, out) != nil) {
 		return catalogFailure(status)
 	}

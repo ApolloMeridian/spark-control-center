@@ -47,6 +47,8 @@
 .sql-schema { margin-top: 12px; padding: 8px; border-top: 1px solid #f0f0f0; overflow: hidden; }
 .sql-schema-field { display: flex; overflow: hidden; }
 .sql-schema-field .ant-space-item { min-width: 0; }
+.sql-snapshot { display: grid; gap: 2px; min-width: 0; padding-block: 4px; }
+.sql-snapshot > .ant-typography { min-width: 0; overflow-wrap: anywhere; }
 .sql-grant-form { margin-bottom: 12px; }
 .sql-grant-form .ant-select { min-width: 220px; }
 

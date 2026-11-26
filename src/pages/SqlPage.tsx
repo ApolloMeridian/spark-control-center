@@ -1,11 +1,11 @@
 import {
-  App, Button, Card, Empty, Input, Popconfirm, Select, Space, Table, Tabs,
+  App, Button, Card, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
   Tag, Typography,
 } from "antd";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { useAuth } from "../auth";
-import SqlCatalog, { sqlRequest as request, useSqlCatalogWidth } from "../components/SqlCatalog";
+import SqlCatalog, { quoteRelation, sqlRequest as request, SqlRequestError, useSqlCatalogWidth } from "../components/SqlCatalog";
 import type { SqlEditorHandle } from "../components/SqlEditor";
 import { useI18n } from "../i18n";
 import { hasPermission } from "../permissions";
@@ -63,6 +63,27 @@ const availablePrivilege = (scope: Grant["scope"], action: string) =>
   ((scope !== "table" && scope !== "view") || action !== "create") &&
   (scope !== "view" || ["read", "delete", "metadataRead", "metadataWrite"].includes(action));
 const active = (query?: Query) => query?.state === "queued" || query?.state === "running";
+const riskLabels = {
+  overwrite: ["Overwrite table data", "覆盖表数据"],
+  "update-all": ["Update every row", "更新全部行"],
+  "delete-all": ["Delete every row", "删除全部行"],
+  drop: ["Drop catalog object", "删除目录对象"],
+  purge: ["Drop table and purge its data", "删除表及底层数据"],
+  "snapshot-change": ["Change the active snapshot", "变更当前快照"],
+  expire: ["Expire snapshots", "清理过期快照"],
+  "orphan-clean": ["Delete orphan files", "删除孤儿文件"],
+  "drop-ref": ["Drop a branch or tag", "删除分支或标签"],
+} as const;
+type SqlRisk = { kind: keyof typeof riskLabels; resource: string; statement: number };
+type SqlSubmission = { sql: string; requestId: string; acknowledgedRisks?: string[] };
+
+function confirmationRisks(error: unknown): SqlRisk[] | undefined {
+  if (!(error instanceof SqlRequestError) || error.status !== 409 || error.payload.code !== "SQL_RISK_CONFIRMATION_REQUIRED") return;
+  const risks = error.payload.risks;
+  if (Array.isArray(risks) && risks.length && risks.every((risk) => risk && Object.hasOwn(riskLabels, risk.kind) &&
+    typeof risk.resource === "string" && Number.isInteger(risk.statement) && risk.statement > 0)) return risks;
+}
+
 const jsonBody = (method: string, body: object): RequestInit => ({
   method,
   headers: { "Content-Type": "application/json" },
@@ -111,6 +132,7 @@ export default function SqlPage() {
   const [page, setPage] = useState(1);
   const [rows, setRows] = useState<unknown[][]>([]);
   const [loading, setLoading] = useState(false);
+  const [confirmation, confirm] = useState<{ submission: SqlSubmission; risks: SqlRisk[] }>();
   const [grants, setGrants] = useState<GrantsInfo>({ grants: [], users: [] });
   const [grantUser, setGrantUser] = useState<string>();
   const [grantTable, setGrantTable] = useState("");
@@ -202,18 +224,29 @@ export default function SqlPage() {
     return () => controller.abort();
   }, [pages, page, resultId, notify]);
 
-  async function submit() {
-    const executionText = editor.current?.executionText() ?? sql;
-    if (!executionText.trim() || loading) return;
+  async function submit(confirmed?: SqlSubmission) {
+    if (loading || (confirmation && !confirmed)) return;
+    const submission = confirmed ?? { sql: editor.current?.executionText() ?? sql, requestId: crypto.randomUUID() };
+    if (!submission.sql.trim()) return;
     setLoading(true);
     try {
-      const next = await request<{ id: string }>("/queries", jsonBody("POST", {
-        sql: executionText, requestId: crypto.randomUUID(),
-      }));
+      const next = await request<{ id: string }>("/queries", jsonBody("POST", submission));
+      confirm(undefined);
       setQueryID(next.id);
       setTab("result");
     } catch (error) {
-      notify(error);
+      const risks = confirmationRisks(error);
+      if (risks) confirm({ submission, risks });
+      else {
+        confirm(undefined);
+        if (error instanceof SqlRequestError && error.status === 400) {
+          const detail = error.payload.error as { class?: string; line?: number; column?: number } | undefined;
+          if (detail?.class === "PARSE_SYNTAX_ERROR" && Number.isInteger(detail.line) && Number.isInteger(detail.column) && detail.line! > 0 && detail.column! > 0) {
+            editor.current?.showSyntaxError(detail.line!, detail.column!, en ? "Invalid Spark SQL syntax" : "Spark SQL 语法错误");
+          }
+        }
+        notify(error);
+      }
     } finally {
       setLoading(false);
     }
@@ -270,6 +303,22 @@ export default function SqlPage() {
 
   return <div className="sql-workspace">
     <Typography.Title level={2}>{en ? "SQL workspace" : "SQL 工作台"}</Typography.Title>
+    <Modal open={!!confirmation} title={en ? "Confirm SQL operations" : "确认 SQL 操作"}
+      okText={en ? "Run SQL" : "确认执行"} cancelText={en ? "Cancel" : "取消"}
+      okButtonProps={{ danger: true }} confirmLoading={loading}
+      closable={!loading} keyboard={!loading} maskClosable={false}
+      onCancel={() => { if (!loading) confirm(undefined); }}
+      onOk={() => {
+        if (!confirmation) return;
+        const acknowledgedRisks = confirmation.risks.map(({ statement, kind, resource }) => `${statement}:${kind}:${resource}`);
+        void submit({ ...confirmation.submission, acknowledgedRisks });
+      }}>
+      <ul>{confirmation?.risks.map(({ statement, kind, resource }) => (
+        <li key={`${statement}:${kind}:${resource}`}>
+          {en ? `Statement ${statement}` : `语句 ${statement}`} · {riskLabels[kind][en ? 0 : 1]} <code>{resource}</code>
+        </li>
+      ))}</ul>
+    </Modal>
     <div className="sql-panels" style={{ "--sql-catalog-width": `${catalogWidth}px` } as CSSProperties}>
       <SqlCatalog en={en} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={setSql} />
       <div className="sql-main">
@@ -303,7 +352,7 @@ export default function SqlPage() {
                 <Button disabled={historyBusy || !historyHasNext} onClick={() => setHistoryPage(historyPage + 1)}>{en ? "Next" : "下一页"}</Button>
               </Space>
             </> },
-            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} refresh={(name) => setChanged({ name })} notify={notify} /> },
+            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} onGenerate={(statement) => { setSql(statement); setTab("result"); }} /> },
             ...(manager ? [{ key: "grants", label: en ? "Table grants" : "表授权", children: <>
               <Space wrap className="sql-grant-form">
                 <Select showSearch optionFilterProp="label" placeholder={en ? "Select a user" : "选择用户"}
@@ -346,28 +395,28 @@ export default function SqlPage() {
   </div>;
 }
 
-function CatalogChanges({ en, refresh, notify }: { en: boolean; refresh: (name: string) => void; notify: (error: unknown) => void }) {
-  const { message } = App.useApp();
+function CatalogChanges({ en, onGenerate }: { en: boolean; onGenerate: (statement: string) => void }) {
   const [scope, setScope] = useState<"namespace" | "table">("namespace");
   const [operation, setOperation] = useState("create");
   const [name, setName] = useState("");
   const [comment, setComment] = useState("");
-  const [fields, setFields] = useState("id: long");
-  const [busy, setBusy] = useState(false);
-  async function apply() {
-    setBusy(true);
-    try {
-      await request("/catalog", jsonBody("POST", {
-        operation, scope, name: name.trim(), comment, fields: scope === "table" && operation === "create" ?
-          fields.split("\n").filter((line) => line.trim()).map((line) => {
-            const [name, type] = line.split(":", 2).map((part) => part.trim());
-            return { name, type };
-          }) : [],
-      }));
-      refresh(name.trim());
-      void message.success(en ? "Catalog updated" : "目录已更新");
-    } catch (error) { notify(error); }
-    finally { setBusy(false); }
+  const [fields, setFields] = useState("id BIGINT");
+  const parts = name.trim().split(".");
+  const valid = parts[0] === "polaris" && parts.length >= (scope === "table" ? 3 : 2) && parts.length <= (scope === "table" ? 8 : 7) &&
+    parts.slice(1).every((part) => /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(part));
+  function generate() {
+    if (!valid) return;
+    const relation = quoteRelation(name.trim());
+    const entity = scope === "table" ? "TABLE" : "NAMESPACE";
+    const literal = "'" + comment.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
+    switch (operation) {
+      case "delete": onGenerate(`DROP ${entity} ${relation};`); break;
+      case "comment": onGenerate(`COMMENT ON ${entity} ${relation} IS ${comment ? literal : "NULL"};`); break;
+      default: {
+        const schema = scope === "table" ? ` (\n${fields.trim()}\n) USING iceberg` : "";
+        onGenerate(`CREATE ${entity} ${relation}${schema}${comment ? ` COMMENT ${literal}` : ""};`);
+      }
+    }
   }
   return <Space direction="vertical" className="sql-full-width">
     <Space wrap>
@@ -383,9 +432,8 @@ function CatalogChanges({ en, refresh, notify }: { en: boolean; refresh: (name: 
     </Space>
     <Input aria-label={en ? "Qualified resource" : "资源全名"} placeholder={scope === "namespace" ? "polaris.namespace" : "polaris.namespace.table"} value={name} onChange={(event) => setName(event.target.value)} />
     {operation !== "delete" && <Input aria-label={en ? "Comment" : "备注"} placeholder={en ? "Comment" : "备注"} value={comment} onChange={(event) => setComment(event.target.value)} maxLength={1024} />}
-    {operation === "create" && scope === "table" && <Input.TextArea aria-label={en ? "Fields (name: type, one per line)" : "字段（每行一个 名称: 类型）"} value={fields} rows={4} onChange={(event) => setFields(event.target.value)} />}
-    {operation === "delete" ? <Popconfirm title={en ? `Remove ${name.trim()} from Polaris?` : `从 Polaris 移除 ${name.trim()}？`} onConfirm={apply}>
-      <Button danger loading={busy} disabled={!name.trim()}>{en ? "Remove" : "移除"}</Button>
-    </Popconfirm> : <Button type="primary" loading={busy} disabled={!name.trim()} onClick={() => void apply()}>{en ? "Apply" : "应用"}</Button>}
+    {operation === "create" && scope === "table" && <Input.TextArea aria-label={en ? "Columns (Spark SQL)" : "列定义（Spark SQL）"} value={fields} rows={4} onChange={(event) => setFields(event.target.value)} />}
+    <Button type="primary" disabled={!valid || (operation === "create" && scope === "table" && !fields.trim())}
+      onClick={generate}>{en ? "Insert SQL into editor" : "插入 SQL 到编辑器"}</Button>
   </Space>;
 }

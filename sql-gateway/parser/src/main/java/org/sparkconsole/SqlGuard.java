@@ -36,6 +36,8 @@ import org.apache.spark.sql.execution.command.ExplainCommand;
 import org.apache.spark.sql.execution.command.CreateViewCommand;
 import org.apache.spark.sql.execution.command.CreateTableLikeCommand;
 import org.apache.spark.sql.execution.command.DescribeQueryCommand;
+import org.apache.spark.sql.execution.command.ResetCommand;
+import org.apache.spark.sql.execution.command.SetCommand;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.unsafe.types.UTF8String;
@@ -83,8 +85,8 @@ public final class SqlGuard {
             "manifests", "partitions", "refs", "all_data_files", "all_delete_files",
             "all_files", "all_manifests", "all_entries", "position_deletes", "metadata_log_entries");
 
-    private static String identifier(String value) {
-        if (!value.matches("[a-z_][a-z0-9_-]{0,127}")) {
+    static String identifier(String value) {
+        if (!value.matches("[A-Za-z_][A-Za-z0-9_-]{0,127}")) {
             throw new UnsupportedOperationException("Unsupported identifier");
         }
         return value;
@@ -196,7 +198,8 @@ public final class SqlGuard {
             String[] segments = name.toString().split("\\.");
             String last = segments[segments.length - 1];
             boolean branch = branchTable(segments);
-            if (segments.length > 3 && ((!allowBranch || !branch) && last.matches("(branch|tag|snapshot_id|at_timestamp)_.+"))) {
+            if (segments.length > 3 && ((!allowBranch || !branch) &&
+                    last.toLowerCase(Locale.ROOT).matches("(branch|tag|snapshot_id|at_timestamp)_.+"))) {
                 throw new UnsupportedOperationException("Use VERSION AS OF for explicit historical reads");
             }
             boolean metadata = metadataTable(segments);
@@ -209,7 +212,7 @@ public final class SqlGuard {
     }
 
     private static boolean metadataTable(String[] segments) {
-        return segments.length > 3 && ICEBERG_METADATA_TABLES.contains(segments[segments.length - 1]);
+        return segments.length > 3 && ICEBERG_METADATA_TABLES.contains(segments[segments.length - 1].toLowerCase(Locale.ROOT));
     }
 
     private static boolean branchTable(String[] segments) {
@@ -367,6 +370,55 @@ public final class SqlGuard {
         var parts = new SparkSqlParser().parseMultipartIdentifier(table.value().toString());
         if (parts.size() < 2) throw new UnsupportedOperationException("Qualify the maintenance table with its namespace");
         return access("table", action, resource(parts, false));
+    }
+
+    static String procedureBinding(CallStatement call) throws Exception {
+        var guard = new SqlGuard("", Set.of());
+        String target = guard.maintenance(call);
+        return guard.operation + "@" + target.substring(target.lastIndexOf('\t') + "\tpolaris.".length());
+    }
+
+    static String sessionSetting(LogicalPlan plan) {
+        final String key;
+        String value = null;
+        if (plan instanceof SetCommand) {
+            var setting = ((SetCommand)plan).kv();
+            if (setting.isEmpty()) throw unsupportedSetting();
+            key = setting.get()._1();
+            value = setting.get()._2().getOrElse(() -> null);
+        } else if (plan instanceof ResetCommand) {
+            key = ((ResetCommand)plan).config().getOrElse(() -> "");
+        } else {
+            throw unsupportedSetting();
+        }
+        boolean valid;
+        switch (key) {
+            case "spark.sql.shuffle.partitions":
+                valid = value == null || (value.matches("[1-9][0-9]{0,3}") && Integer.parseInt(value) <= 4000);
+                break;
+            case "spark.sql.adaptive.enabled":
+            case "spark.sql.adaptive.coalescePartitions.enabled":
+            case "spark.sql.ansi.enabled":
+                valid = value == null || Set.of("true", "false").contains(value);
+                break;
+            default: throw unsupportedSetting();
+        }
+        if (!valid) throw unsupportedSetting();
+        return key;
+    }
+
+    static void checkInsert(InsertIntoStatement insert) {
+        if (insert.ifPartitionNotExists()) throw new UnsupportedOperationException("INSERT IF NOT EXISTS is unavailable for Iceberg");
+        var partitions = insert.partitionSpec().valuesIterator();
+        while (partitions.hasNext()) {
+            if (partitions.next().isEmpty()) {
+                throw new UnsupportedOperationException("Specify static values for identity partition columns, or omit PARTITION");
+            }
+        }
+    }
+
+    private static UnsupportedOperationException unsupportedSetting() {
+        return new UnsupportedOperationException("This Spark SQL session setting or value is managed by the platform");
     }
 
     private void inspectRewriteOptions(Expression expression) {
@@ -544,23 +596,32 @@ public final class SqlGuard {
         Set<String> tables = new TreeSet<>();
         List<String> permissions = new ArrayList<>();
         List<String> targets = new ArrayList<>();
+        List<String> risks = new ArrayList<>();
         var parsed = parse(sql);
         String result = "command";
         if (parsed instanceof InsertIntoStatement) {
             var insert = (InsertIntoStatement) parsed;
-            if (insert.ifPartitionNotExists() || !insert.partitionSpec().isEmpty()) {
-                throw new UnsupportedOperationException("Use Iceberg hidden partitioning with INSERT without PARTITION");
-            }
-            permissions.add(tableWrite(insert.overwrite() ? "overwrite" : "write", insert.table()));
+            checkInsert(insert);
+            String target = tableWrite(insert.overwrite() ? "overwrite" : "write", insert.table());
+            permissions.add(target);
+            if (insert.overwrite()) risks.add(risk("overwrite", target));
             plan(insert.query(), Set.of(), tables);
         } else if (parsed instanceof UpdateTable) {
             var update = (UpdateTable)parsed;
-            permissions.add(tableWrite("update", update.table()));
+            String target = tableWrite("update", update.table());
+            permissions.add(target);
+            if (update.condition().isEmpty()) risks.add(risk("update-all", target));
         } else if (parsed instanceof DeleteFromTable) {
             var delete = (DeleteFromTable)parsed;
-            permissions.add(tableWrite("deleteRows", delete.table()));
+            String target = tableWrite("deleteRows", delete.table());
+            permissions.add(target);
+            if (delete.condition() instanceof Literal && Boolean.TRUE.equals(((Literal)delete.condition()).value())) {
+                risks.add(risk("delete-all", target));
+            }
         } else if (parsed instanceof TruncateTable) {
-            permissions.add(access("table", "deleteRows", object(((TruncateTable)parsed).table())));
+            String target = access("table", "deleteRows", object(((TruncateTable)parsed).table()));
+            permissions.add(target);
+            risks.add(risk("delete-all", target));
         } else if (parsed instanceof MergeIntoTable) {
             var merge = (MergeIntoTable)parsed;
             permissions.add(tableWrite("merge", merge.targetTable()));
@@ -586,7 +647,9 @@ public final class SqlGuard {
             throw new UnsupportedOperationException("CREATE TABLE LIKE is unavailable for managed Iceberg; use reviewed SHOW CREATE TABLE output");
         } else if (parsed instanceof DropTable) {
             var drop = (DropTable)parsed;
-            permissions.add(access("table", drop.purge() ? "purge" : "delete", object(drop.child())));
+            String target = access("table", drop.purge() ? "purge" : "delete", object(drop.child()));
+            permissions.add(target);
+            risks.add(risk(drop.purge() ? "purge" : "drop", target));
         } else if (parsed instanceof CreateView) {
             var create = (CreateView)parsed;
             properties(create.properties().keysIterator(), Set.of("comment"));
@@ -608,7 +671,9 @@ public final class SqlGuard {
             permissions.add(access("view", "metadataWrite", object(alter.child())));
             plan(alter.query(), Set.of(), tables);
         } else if (parsed instanceof DropView) {
-            permissions.add(access("view", "delete", object(((DropView)parsed).child())));
+            String target = access("view", "delete", object(((DropView)parsed).child()));
+            permissions.add(target);
+            risks.add(risk("drop", target));
         } else if (parsed instanceof SetViewProperties || parsed instanceof UnsetViewProperties) {
             if (parsed instanceof SetViewProperties) {
                 properties(((SetViewProperties)parsed).properties().keysIterator(), Set.of("comment"));
@@ -687,11 +752,24 @@ public final class SqlGuard {
         } else if (parsed instanceof DropNamespace) {
             var drop = (DropNamespace)parsed;
             if (drop.cascade()) throw new UnsupportedOperationException("Drop child objects first");
-            permissions.add(access("namespace", "delete", namespace(drop.namespace())));
+            String target = access("namespace", "delete", namespace(drop.namespace()));
+            permissions.add(target);
+            risks.add(risk("drop", target));
         } else if (parsed instanceof SetNamespaceProperties) {
             var set = (SetNamespaceProperties)parsed;
             properties(set.properties().keysIterator(), Set.of("comment"));
             permissions.add(access("namespace", "metadataWrite", namespace(set.namespace())));
+        } else if (parsed instanceof CommentOnNamespace) {
+            String name = namespace(parsed.children().head());
+            permissions.add(access(qualify(name), "metadataWrite", name));
+        } else if (parsed instanceof CommentOnTable) {
+            permissions.add(access("table", "metadataWrite", object(parsed.children().head())));
+        } else if (parsed instanceof RefreshTable) {
+            permissions.add(access("table", "metadataRead", object(parsed.children().head())));
+        } else if (parsed instanceof SetCommand || parsed instanceof ResetCommand) {
+            operation = parsed instanceof SetCommand ? "set_session" : "reset_session";
+            auditReference("setting", sessionSetting(parsed));
+            result = parsed instanceof SetCommand ? "metadata" : "command";
         } else if (parsed instanceof SetCatalogAndNamespace) {
             String selected = namespace(parsed.children().head());
             permissions.add(access(qualify(selected), "metadataRead", selected));
@@ -724,7 +802,21 @@ public final class SqlGuard {
         } else if (parsed instanceof AnalyzeTable || parsed instanceof AnalyzeColumn || parsed instanceof AnalyzeTables) {
             throw new UnsupportedOperationException("ANALYZE TABLE is unavailable for managed Iceberg V2 tables");
         } else if (parsed instanceof CallStatement) {
-            permissions.add(maintenance((CallStatement)parsed));
+            String target = maintenance((CallStatement)parsed);
+            permissions.add(target);
+            switch (operation) {
+                case "rollback_to_snapshot":
+                case "rollback_to_timestamp":
+                case "set_current_snapshot":
+                case "cherrypick_snapshot":
+                case "fast_forward":
+                case "publish_changes": risks.add(risk("snapshot-change", target)); break;
+                case "expire_snapshots": risks.add(risk("expire", target)); break;
+                case "remove_orphan_files":
+                    if (target.startsWith("table\tdeleteOrphanFiles\t")) risks.add(risk("orphan-clean", target));
+                    break;
+                default: break;
+            }
             result = "metadata";
         } else {
             plan(parsed, Set.of(), tables);
@@ -748,7 +840,19 @@ public final class SqlGuard {
         if (!operation.isEmpty()) permissions.add("operation\t" + operation);
         permissions.addAll(auditReferences);
         permissions.addAll(targets);
+        permissions.addAll(risks);
+        if (parsed instanceof DropBranch || parsed instanceof DropTag) {
+            permissions.add(risk("drop-ref", permissions.get(0)));
+        }
+        if (operation.equals("set_current_snapshot_property") || operation.equals("cherrypick_snapshot_property") ||
+                operation.equals("replace_branch") || operation.equals("create_or_replace_branch")) {
+            permissions.add(risk("snapshot-change", permissions.get(0)));
+        }
         return result + "\n" + String.join("\n", permissions);
+    }
+
+    private static String risk(String kind, String access) {
+        return "risk\t" + kind + access.substring(access.lastIndexOf('\t'));
     }
 
     private static String referenceOperation(boolean create, boolean replace, String refType) {
@@ -785,8 +889,11 @@ public final class SqlGuard {
             } catch (UnsupportedOperationException failure) {
                 status = 422;
                 response = failure.getMessage().getBytes(StandardCharsets.UTF_8);
-            } catch (ParseException ignored) {
-                // Catalyst parse errors can contain the input statement.
+            } catch (ParseException failure) {
+                // Only return coordinates. Catalyst diagnostics can contain SQL and literal values.
+                int line = (Integer)failure.start().line().getOrElse(() -> 0);
+                int column = (Integer)failure.start().startPosition().getOrElse(() -> -1) + 1;
+                response = ("{\"line\":" + line + ",\"column\":" + column + "}").getBytes(StandardCharsets.UTF_8);
             } catch (StackOverflowError ignored) {
                 status = 422;
                 response = "SQL is too deeply nested".getBytes(StandardCharsets.UTF_8);

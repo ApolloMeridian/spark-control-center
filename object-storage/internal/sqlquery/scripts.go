@@ -12,14 +12,34 @@ import (
 
 // Split Spark statements before parsing so quotes and comments can contain semicolons.
 func splitStatements(source string) ([]string, error) {
-	var statements []string
+	parts, err := splitSQL(source)
+	if err != nil {
+		return nil, err
+	}
+	statements := make([]string, len(parts))
+	for i, part := range parts {
+		statements[i] = part.text
+	}
+	return statements, nil
+}
+
+type sqlSegment struct {
+	text   string
+	offset int
+}
+
+func splitSQL(source string) ([]sqlSegment, error) {
+	var statements []sqlSegment
 	var quote byte
 	var block int
 	lineComment, content := false, false
 	start := 0
 	appendStatement := func(end int) {
 		if content {
-			statements = append(statements, strings.TrimSpace(source[start:end]))
+			raw := source[start:end]
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				statements = append(statements, sqlSegment{trimmed, start + strings.Index(raw, trimmed)})
+			}
 		}
 		content = false
 		start = end + 1
@@ -81,9 +101,48 @@ func splitStatements(source string) ([]string, error) {
 	return statements, nil
 }
 
+func planningPosition(source string, part sqlSegment, line, column int) (int, int) {
+	if line < 1 || column < 1 {
+		return 0, 0
+	}
+	lines := strings.Split(part.text, "\n")
+	if line > len(lines) {
+		return 0, 0
+	}
+	prefix := source[:part.offset]
+	if line == 1 {
+		prefix = prefix[strings.LastIndexByte(prefix, '\n')+1:]
+	} else {
+		prefix = ""
+	}
+	points := []rune(strings.TrimSuffix(lines[line-1], "\r"))
+	beforeError := string(points[:min(column-1, len(points))])
+	return strings.Count(source[:part.offset], "\n") + line, 1 + utf16Length(prefix) + utf16Length(beforeError)
+}
+
+func utf16Length(text string) int {
+	length := 0
+	for _, point := range text {
+		length++
+		if point > 0xFFFF {
+			length++
+		}
+	}
+	return length
+}
+
 type planningContext struct {
 	namespace string
 	tempViews map[string][]objectAccess
+}
+
+func (scope *planningContext) apply(plan statementPlan) {
+	switch plan.Kind {
+	case "use":
+		scope.namespace = plan.Value
+	case "temp":
+		scope.tempViews[plan.Value] = plan.Access
+	}
 }
 
 func (s *Server) policyVersion(ctx context.Context, x user) (string, error) {
@@ -141,6 +200,10 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 			ids, planErr = s.authorize(ctx, parent.x, plan.Access)
 			planErr = failedDuring("authorization", planErr)
 		}
+		if planErr == nil {
+			planErr = failedDuring("confirmation", checkRisks(plan.Risks, index+1, parent.AcknowledgedRisks))
+		}
+		plan.Risks = numberedRisks(plan.Risks, index+1)
 		if ids == nil {
 			ids = []string{}
 		}
@@ -176,12 +239,7 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 		if finished {
 			return true, nil
 		}
-		switch plan.Kind {
-		case "use":
-			scope.namespace = plan.Value
-		case "temp":
-			scope.tempViews[plan.Value] = plan.Access
-		}
+		scope.apply(plan)
 	}
 	return false, nil
 }

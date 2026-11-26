@@ -1,6 +1,6 @@
 image:
   repository: registry.example.com/platform/spark-control-center
-  tag: "1.6.1-patch-v3"
+  tag: "1.6.2"
 
 backend:
   enabled: false

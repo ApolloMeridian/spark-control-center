@@ -8,6 +8,7 @@ browser.MonacoEnvironment ??= { getWorker: () => new EditorWorker() };
 
 export interface SqlEditorHandle {
   executionText(): string;
+  showSyntaxError(line: number, column: number, message: string): void;
 }
 
 interface SqlEditorProps {
@@ -19,6 +20,7 @@ interface SqlEditorProps {
 const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor({ value, onChange, onRun }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const instance = useRef<monaco.editor.IStandaloneCodeEditor>();
+  const submitted = useRef<{ version: number; line: number; column: number }>();
   const current = useRef({ value, onChange, onRun });
   current.current = { value, onChange, onRun };
 
@@ -27,8 +29,29 @@ const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor
       const editor = instance.current;
       const selection = editor?.getSelection();
       const model = editor?.getModel();
-      if (model && selection && !selection.isEmpty()) return model.getValueInRange(selection);
+      if (model) {
+        monaco.editor.setModelMarkers(model, "spark-sql", []);
+        const start = selection?.getStartPosition();
+        const selected = start && selection && !selection.isEmpty();
+        submitted.current = { version: model.getVersionId(), line: selected ? start.lineNumber : 1, column: selected ? start.column : 1 };
+        if (selected) return model.getValueInRange(selection);
+      }
       return model?.getValue() ?? current.current.value;
+    },
+    showSyntaxError(line, column, message) {
+      const editor = instance.current;
+      const model = editor?.getModel();
+      const start = submitted.current;
+      if (!model || !start || model.getVersionId() !== start.version) return;
+      const position = model.validatePosition({ lineNumber: start.line + line - 1, column: line === 1 ? start.column + column - 1 : column });
+      const word = model.getWordAtPosition(position);
+      const endColumn = word?.endColumn ?? Math.min(position.column + 1, model.getLineMaxColumn(position.lineNumber));
+      monaco.editor.setModelMarkers(model, "spark-sql", [{
+        severity: monaco.MarkerSeverity.Error, message,
+        startLineNumber: position.lineNumber, startColumn: word?.startColumn ?? position.column,
+        endLineNumber: position.lineNumber, endColumn,
+      }]);
+      editor?.revealPositionInCenterIfOutsideViewport(position);
     },
   }), []);
 
@@ -47,7 +70,10 @@ const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor
       editContext: false,
     });
     instance.current = editor;
-    const listener = model.onDidChangeContent(() => current.current.onChange(model.getValue()));
+    const listener = model.onDidChangeContent(() => {
+      monaco.editor.setModelMarkers(model, "spark-sql", []);
+      current.current.onChange(model.getValue());
+    });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => current.current.onRun());
     return () => {
       instance.current = undefined;

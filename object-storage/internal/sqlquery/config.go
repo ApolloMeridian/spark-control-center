@@ -27,11 +27,14 @@ type Config struct {
 	SigningKey, StorageURL, PolarisID, PolarisSecret, PolarisRole string
 	Bootstrap                                                     []BootstrapUser
 	MaxRows, MaxBytes, Workers                                    int
+	MetadataBytes                                                 int
 	Timeout, Retention, HistoryRetention, AuditRetention          time.Duration
+	EnableOrphanFiles                                             bool
 }
 
 var safeName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,127}$`)
-var catalogName = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,127}$`)
+var catalogName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,127}$`)
+var reservedIcebergSelector = regexp.MustCompile(`^(?:branch|tag|snapshot_id|at_timestamp)_.+$`)
 var userName = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 var icebergMetadataTables = map[string]bool{
 	"entries": true, "files": true, "data_files": true, "delete_files": true, "history": true,
@@ -47,6 +50,13 @@ func LoadConfig() (Config, error) {
 		Kyuubi: strings.TrimRight(env("SQL_KYUUBI_URL"), "/"), Polaris: strings.TrimRight(env("SQL_POLARIS_URL"), "/"),
 		Realm: env("SQL_POLARIS_REALM"), Warehouse: env("SQL_POLARIS_WAREHOUSE"), CAFile: env("SQL_CA_FILE"),
 		PolarisID: env("SQL_POLARIS_CLIENT_ID"), PolarisSecret: env("SQL_POLARIS_CLIENT_SECRET"), PolarisRole: env("SQL_POLARIS_ROLE"),
+	}
+	switch env("SQL_ENABLE_ORPHAN_FILES") {
+	case "true":
+		cfg.EnableOrphanFiles = true
+	case "", "false":
+	default:
+		return cfg, errors.New("SQL_ENABLE_ORPHAN_FILES must be true or false")
 	}
 	host, user, password := env("DATABASE_HOST"), env("DATABASE_USERNAME"), env("DATABASE_PASSWORD")
 	name, port, ssl := env("DATABASE_NAME"), env("DATABASE_PORT"), env("DATABASE_SSLMODE")
@@ -88,6 +98,14 @@ func LoadConfig() (Config, error) {
 			return cfg, fmt.Errorf("invalid %s", setting.key)
 		}
 		*setting.value = n
+	}
+	cfg.MetadataBytes = 32 << 20
+	if raw := env("SQL_METADATA_MAX_BYTES"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 8<<20 || n > 128<<20 {
+			return cfg, errors.New("SQL_METADATA_MAX_BYTES must be between 8 MiB and 128 MiB")
+		}
+		cfg.MetadataBytes = n
 	}
 	cfg.Timeout, err = time.ParseDuration(env("SQL_QUERY_TIMEOUT"))
 	if err != nil || cfg.Timeout < time.Minute || cfg.Timeout > 30*time.Minute {
@@ -131,8 +149,11 @@ func validTable(name string) bool {
 	if len(parts) < 3 || len(parts) > 8 || parts[0] != "polaris" {
 		return false
 	}
-	if len(parts) > 3 && icebergMetadataTables[parts[len(parts)-1]] {
-		return false
+	if len(parts) > 3 {
+		last := strings.ToLower(parts[len(parts)-1])
+		if icebergMetadataTables[last] || reservedIcebergSelector.MatchString(last) {
+			return false
+		}
 	}
 	for _, part := range parts[1:] {
 		if !catalogName.MatchString(part) {
@@ -144,7 +165,7 @@ func validTable(name string) bool {
 
 func metadataBase(name string) (string, bool) {
 	at := strings.LastIndexByte(name, '.')
-	if at < 1 || !icebergMetadataTables[name[at+1:]] || !validTable(name[:at]) {
+	if at < 1 || !icebergMetadataTables[strings.ToLower(name[at+1:])] || !validTable(name[:at]) {
 		return "", false
 	}
 	return name[:at], true

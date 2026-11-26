@@ -100,6 +100,8 @@ JSON models: `src/types.ts`, `src/workflows.ts`, `src/objectStorage.ts` and `bac
 | GET | `/v1/sql/queries/{id}/pages/{page}` |
 | GET | `/v1/sql/queries/{id}/statement` |
 | GET | `/v1/sql/table` |
+| GET | `/v1/sql/table/evolution` |
+| GET | `/v1/sql/table/snapshots` |
 | GET | `/v1/sql/tables` |
 | GET | `/v1/sql/view` |
 | GET | `/v1/sql/views` |

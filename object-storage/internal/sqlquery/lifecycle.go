@@ -23,6 +23,7 @@ ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS parent_id uuid;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS ordinal integer NOT NULL DEFAULT 1;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS statement_count integer NOT NULL DEFAULT 1;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS policy_version text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS acknowledged_risks text[] NOT NULL DEFAULT '{}';
 CREATE UNIQUE INDEX IF NOT EXISTS console_sql_steps_idx ON console_sql_queries(parent_id,ordinal) WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS console_sql_cleanup_idx ON console_sql_queries(catalog,cleanup_after)
 	WHERE cleanup_after IS NOT NULL;

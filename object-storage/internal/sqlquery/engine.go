@@ -53,6 +53,13 @@ func (s *Server) run(ctx context.Context, job work) {
 }
 
 func (s *Server) execute(ctx context.Context, job work) (query, error) {
+	parsed, err := s.clients.parse(ctx, job.SQL, planningContext{})
+	if err != nil {
+		return job.q, failedDuring("planning", err)
+	}
+	if err := checkRisks(parsed.Risks, 1, job.AcknowledgedRisks); err != nil {
+		return job.q, failedDuring("confirmation", err)
+	}
 	bindings, err := s.bindQuery(ctx, job)
 	if err != nil {
 		return job.q, err
@@ -78,8 +85,9 @@ func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, stri
 	}
 	var session handle
 	status, err := s.clients.engine(ctx, p, http.MethodPost, "/sessions", map[string]any{"configs": map[string]string{
-		"spark.sql.sparkconsole.session": job.q.ID,
-		"spark.sql.iceberg.merge-schema": "false",
+		"spark.sql.sparkconsole.session":           job.q.ID,
+		"spark.sql.iceberg.merge-schema":           "false",
+		"spark.sql.sources.partitionOverwriteMode": "dynamic",
 	}}, &session)
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return p, "", nil, fmt.Errorf("Kyuubi REST rejected the signed console identity (HTTP %d); verify the shared signing key", status)
@@ -97,7 +105,7 @@ func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, stri
 		closeSession()
 		return p, "", nil, err
 	}
-	if err := s.verifySQLValue(ctx, p, sessionPath, "SELECT spark_console_guard_version()", "spark-console-driver-v4", 0); err != nil {
+	if err := s.verifySQLValue(ctx, p, sessionPath, "SELECT spark_console_guard_version()", "spark-console-driver-v5", 0); err != nil {
 		closeSession()
 		return p, "", nil, errors.New("Spark Driver Guard is unavailable")
 	}
@@ -352,17 +360,21 @@ func (s *Server) verifySetting(ctx context.Context, p Profile, session, key, exp
 
 func (s *Server) installTicket(ctx context.Context, p Profile, session, sessionID string, job work, sql, bindings string) error {
 	deadline, _ := ctx.Deadline()
+	procedure, err := job.q.statementPlan().procedureBinding()
+	if err != nil {
+		return err
+	}
 	raw := strings.Join([]string{
 		sessionID, job.x.ID, job.x.Tenant, job.q.Catalog,
 		fingerprint(strings.Join(job.UUIDs, "\n")), fingerprint(sql),
-		strconv.FormatInt(deadline.Unix()+15, 10), job.q.statementPlan().description(), bindings,
+		strconv.FormatInt(deadline.Unix()+15, 10), job.q.statementPlan().description(), bindings, procedure,
 	}, "\n")
 	payload := base64.RawURLEncoding.EncodeToString([]byte(raw))
 	mac := hmac.New(sha256.New, []byte(s.cfg.SigningKey))
-	mac.Write([]byte("spark-console-driver-v1\n" + payload))
+	mac.Write([]byte("spark-console-driver-v2\n" + payload))
 	ticket := payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	var result handle
-	_, err := s.clients.engine(ctx, p, http.MethodPost, session+"/operations/statement", map[string]any{
+	_, err = s.clients.engine(ctx, p, http.MethodPost, session+"/operations/statement", map[string]any{
 		"statement": "SET spark.sql.sparkconsole.authorizationToken=" + ticket, "runAsync": true,
 	}, &result)
 	if err != nil || !uuidPattern.MatchString(result.ID) {

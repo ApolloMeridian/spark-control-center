@@ -24,11 +24,12 @@ import (
 var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 
 type Server struct {
-	db      *pgxpool.Pool
-	clients *clients
-	cfg     Config
-	workers chan struct{}
-	wake    chan struct{}
+	db            *pgxpool.Pool
+	clients       *clients
+	cfg           Config
+	workers       chan struct{}
+	wake          chan struct{}
+	metadataSlots chan struct{}
 }
 
 type actor struct {
@@ -139,7 +140,7 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		db.Close()
 		return nil, errors.New("SQL database initialization failed")
 	}
-	s := &Server{db: db, clients: client, cfg: cfg, workers: make(chan struct{}, cfg.Workers), wake: make(chan struct{}, 1)}
+	s := &Server{db: db, clients: client, cfg: cfg, workers: make(chan struct{}, cfg.Workers), wake: make(chan struct{}, 1), metadataSlots: make(chan struct{}, 2)}
 	go s.dispatch(ctx)
 	go s.maintainHistory(ctx)
 	go func() {
@@ -178,6 +179,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/tables", s.auth(s.tables))
 	mux.HandleFunc("GET /v1/namespaces", s.auth(s.namespaces))
 	mux.HandleFunc("GET /v1/table", s.auth(s.table))
+	mux.HandleFunc("GET /v1/table/snapshots", s.auth(s.tableSnapshots))
+	mux.HandleFunc("GET /v1/table/evolution", s.auth(s.tableEvolution))
 	mux.HandleFunc("GET /v1/views", s.auth(s.views))
 	mux.HandleFunc("GET /v1/view", s.auth(s.view))
 	mux.HandleFunc("POST /v1/catalog", s.auth(s.mutateCatalog))

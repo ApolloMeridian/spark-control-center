@@ -258,33 +258,6 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request, x user) {
 	reply(w, 200, info, "")
 }
 
-func (s *Server) table(w http.ResponseWriter, r *http.Request, x user) {
-	name := r.URL.Query().Get("name")
-	if !validTable(name) {
-		reply(w, 400, nil, "invalid table")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	permissions, err := s.grantsFor(ctx, x, false)
-	g, allowed := permits(permissions, "table", name, "metadataRead")
-	if err != nil || !allowed {
-		reply(w, 404, nil, "table unavailable")
-		return
-	}
-	session, err := s.clients.catalog(ctx)
-	if err != nil {
-		reply(w, 503, nil, "Polaris catalog unavailable")
-		return
-	}
-	info, err := session.table(ctx, name)
-	if err != nil || (g.UUID != "" && info.UUID != g.UUID) {
-		reply(w, 404, nil, "table unavailable or replaced")
-		return
-	}
-	reply(w, 200, info, "")
-}
-
 type catalogChange struct {
 	Operation string `json:"operation"`
 	Scope     string `json:"scope"`

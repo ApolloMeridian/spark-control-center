@@ -19,12 +19,14 @@ final class DriverPolicy {
     private final String sqlHash;
     private final String sessionId;
     private final Map<String, String> bindings;
+    private final String procedure;
     private final long expires;
 
-    private DriverPolicy(String sessionId, String sqlHash, Map<String, String> bindings, long expires) {
+    private DriverPolicy(String sessionId, String sqlHash, Map<String, String> bindings, String procedure, long expires) {
         this.sessionId = sessionId;
         this.sqlHash = sqlHash;
         this.bindings = bindings;
+        this.procedure = procedure;
         this.expires = expires;
     }
 
@@ -79,11 +81,11 @@ final class DriverPolicy {
             if (parts.length != 2) throw denied();
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] expected = mac.doFinal(("spark-console-driver-v1\n" + parts[0]).getBytes(StandardCharsets.UTF_8));
+            byte[] expected = mac.doFinal(("spark-console-driver-v2\n" + parts[0]).getBytes(StandardCharsets.UTF_8));
             if (!MessageDigest.isEqual(expected, Base64.getUrlDecoder().decode(parts[1]))) throw denied();
             String[] fields = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8).split("\n", -1);
             long now = Instant.now().getEpochSecond();
-            if (fields.length != 9) throw denied();
+            if (fields.length != 10) throw denied();
             long expiry = Long.parseLong(fields[6]);
             if (!fields[0].equals(session) || fields[1].isEmpty() || fields[2].isEmpty() || !fields[3].equals(catalogHash) ||
                     !fields[4].matches("[a-f0-9]{64}") || !fields[5].matches("[a-f0-9]{64}") ||
@@ -96,7 +98,14 @@ final class DriverPolicy {
                     if (bindings.put(binding[0], binding[1]) != null) throw denied();
                 }
             }
-            return new DriverPolicy(fields[0], fields[5], Map.copyOf(bindings), expiry);
+            if (!fields[9].equals("-")) {
+                String[] target = fields[9].split("@", -1);
+                if (target.length != 2 || !target[0].matches("[a-z_]+") || !bindings.containsKey(target[1]) ||
+                        bindings.get(target[1]).contains(":")) throw denied();
+            } else if (bindings.containsKey("@maintenance") || bindings.containsKey("@compaction")) {
+                throw denied();
+            }
+            return new DriverPolicy(fields[0], fields[5], Map.copyOf(bindings), fields[9], expiry);
         } catch (Exception failure) {
             throw denied();
         }
@@ -119,6 +128,10 @@ final class DriverPolicy {
 
     String binding(String resource) {
         return bindings.get(resource);
+    }
+
+    String procedure() {
+        return procedure;
     }
 
     static IllegalArgumentException denied() {

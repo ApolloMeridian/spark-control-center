@@ -23,18 +23,18 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.1-patch-v3)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.1-patch-v3.jar
+guard_container=$(docker create spark-control-center-sql:1.6.2)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.2.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.1-patch-v3.jar \
+mc cp ./spark-console-sql-guard-1.6.2.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.1-patch-v3.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.2.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -57,9 +57,17 @@ Statement audit events include the target, authorization scope, statement finger
 
 Managed grants and recorded expiry times from `1.6.0-patch` carry forward using the same PostgreSQL database and Polaris configuration. For upgrades from the original `1.6.0`, regrant access to the new managed catalog.
 
+## Upgrade to 1.6.2
+
+- Deploy the SQL gateway and Driver Guard JAR together and restart the dedicated Kyuubi engines. The gateway checks for Driver Guard v5 and uses v2 signed execution tickets.
+- `INSERT OVERWRITE` uses Spark's dynamic partition overwrite mode. On partitioned tables it replaces the partitions present in the input. Whole-table overwrite remains possible on unpartitioned tables. Every overwrite requires confirmation.
+- Orphan-file preview and deletion are disabled by default. To enable both, set `sql.policy.enableOrphanFiles: true`. Preview and deletion require separate privileges, and deletion requires confirmation.
+- Before queuing a script, the gateway checks the syntax and allowed operations of each statement. During execution it rechecks table identity and permissions. A failure stops subsequent statements and preserves committed changes.
+- The catalog form generates SQL in the editor. Review it and select **Run query** to apply the change. The deprecated `POST /v1/sql/catalog` endpoint remains available to existing API clients in this version.
+
 ## Iceberg maintenance SQL and permissions
 
-The target is Spark 3.5.9 and Iceberg 1.10.2 (Spark 3.5, Scala 2.12 runtime). Upgrade the gateway and Driver Guard JAR together, then restart the dedicated Kyuubi SQL engines. Each submission accepts up to 20 statements, 32 KiB of SQL, and a 64 KiB JSON body. Each statement accepts up to 32 input relations and 64 access checks after expanding views. Persistent names use lowercase ASCII letters, digits and underscores, start with a letter or underscore, and accept hyphens in backtick-quoted segments. CTE and session temporary view aliases are case-insensitive.
+The target is Spark 3.5.9 and Iceberg 1.10.2 (Spark 3.5, Scala 2.12 runtime). Each submission accepts up to 20 statements, 32 KiB of SQL, and a 64 KiB JSON body. Each statement accepts up to 32 input relations and 64 access checks after expanding views. Persistent names match Polaris exactly, including case. Names use ASCII letters, digits and underscores, start with a letter or underscore, and accept hyphens in backtick-quoted segments. CTE and session temporary view aliases are case-insensitive.
 
 The following actions are Spark Control Center grants. Polaris independently authorizes the scoped workload principal used by the gateway and Driver.
 
@@ -68,10 +76,12 @@ The following actions are Spark Control Center grants. Polaris independently aut
 | `SELECT`, `EXPLAIN SELECT`, `DESCRIBE QUERY SELECT` | Source relation `read` | Views also require access to their dependencies. `SHOW SYSTEM FUNCTIONS` lists built-ins. |
 | `SHOW CREATE TABLE`, `DESCRIBE TABLE`, `SHOW TBLPROPERTIES` | Object `metadataRead` | Iceberg metadata relations also require base-table `read`. |
 | `CREATE TABLE`, CTAS, create view or namespace | Parent `create` and source `read` | Use managed Iceberg tables. Table creation supports format v1 and v2. |
-| `INSERT INTO`, `INSERT OVERWRITE` | Table `write` or `overwrite` and source `read` | Use hidden Iceberg partitioning. |
+| `INSERT INTO`, `INSERT OVERWRITE` | Table `write` or `overwrite` and source `read` | Use hidden Iceberg partitioning or specify static values for identity partition columns. Spark validates the partition spec. |
 | `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE TABLE` | Table `update`, `deleteRows`, `merge`, `deleteRows` | Subqueries and MERGE source tables require `read`. TRUNCATE removes current rows and preserves the table and its history. |
 | Column or property changes, partition-field evolution, write ordering, identifier fields | Table `metadataWrite` | Editing snapshot retention also requires `expireSnapshots`. |
 | `ALTER VIEW ... AS` and `SET/UNSET TBLPROPERTIES` | View `metadataWrite` and source `read` | The editable view property is `comment`. |
+| `COMMENT ON TABLE`, `COMMENT ON NAMESPACE` | Object `metadataWrite` | `IS NULL` clears the comment. |
+| `REFRESH TABLE` | Object `metadataRead` | Refreshes the current engine's catalog entry. |
 | Rename table or view | Source `metadataWrite` and destination namespace `create` | The destination name must be unoccupied. |
 | Drop table, purge, drop view or empty namespace | Object `delete` or table `purge` | Polaris must support the purge operation. |
 | `rewrite_data_files`, `rewrite_position_delete_files` | Table `rewriteDataFiles` | Literal `options` can set `rewrite-all` or `min-input-files`. |
@@ -89,13 +99,17 @@ Procedure arguments use validated literals and a table qualified with its namesp
 
 Audit records include the Iceberg operation, requested references or snapshots, target table UUID, actor, outcome and duration. `engineSucceeded` distinguishes completed operations from result-page storage failures. When snapshot control procedures return the previous and updated snapshot IDs, the console preserves those IDs in `sqlDetails.outcome` after the result pages expire.
 
-Submission errors distinguish syntax (400), platform capability (422), authorization (403) and parser failure or unavailability (503). Queued scripts record failure phases in history and audit. These responses omit SQL text and upstream stack traces.
+Submission errors distinguish syntax (400), platform capability (422), authorization (403), required risk confirmation (409) and parser failure or unavailability (503). The editor marks syntax errors using the reported line and column when available. The API accepts the listed risks through `acknowledgedRisks`, using `statement:kind:resource` values. Confirmed risks are recorded in the SQL audit. These responses omit SQL text and upstream stack traces.
+
+Within a single script, `SET` and `RESET` accept `spark.sql.shuffle.partitions` (1–4000), `spark.sql.adaptive.enabled`, `spark.sql.adaptive.coalescePartitions.enabled` and `spark.sql.ansi.enabled` (Boolean values). `SET key` reads an allowed setting. Settings use exact key names and apply only to the current run's session.
+
+Open a table in the metadata sidebar to view its format, current snapshot and available record count. **Show snapshots** loads 50 snapshots per page in reverse chronological order. The metadata API also exposes schema, partition and sort evolution. All three endpoints require `metadataRead` and check table identity. `sql.limits.metadataBytes` limits the Polaris response to 32 MiB by default. API responses are capped at 512 KiB. Credential-related property values are redacted.
 
 ### Platform-managed operations
 
 - Implicit schema evolution is disabled. Use `ALTER TABLE` under `metadataWrite` before a regular MERGE under `merge`.
 - `CREATE OR REPLACE TABLE` and `REPLACE TABLE` are disabled. Atomic replacement changes table data and schema and needs separate authorization and identity checks. Use `CREATE TABLE IF NOT EXISTS` or `INSERT OVERWRITE` as appropriate.
 - For `CREATE TABLE LIKE`, review `SHOW CREATE TABLE` output and edit the target. `ANALYZE TABLE` is unavailable for managed Iceberg V2 tables. Query `.files` or `.partitions` for operational statistics. These queries leave Spark optimizer statistics unchanged.
-- Explicit `INSERT ... PARTITION`, `REPLACE WHERE`, format upgrades, arbitrary locations, external UDFs and unlisted settings are denied. The platform handles external import, registration and migration, clones that share source files, and CDC views separately.
+- Dynamic `PARTITION (column)` without a value, `REPLACE WHERE`, format upgrades, arbitrary locations, unlisted settings and external UDFs are denied. The platform handles external import, registration and migration, clones that share source files, and CDC views separately.
 
 See the upstream [Iceberg 1.10.2 DDL](https://iceberg.apache.org/docs/1.10.2/spark-ddl/), [writes](https://iceberg.apache.org/docs/1.10.2/spark-writes/), [maintenance procedures](https://iceberg.apache.org/docs/1.10.2/spark-procedures/) and [Polaris 1.6.0](https://polaris.apache.org/releases/1.6.0/) documentation.

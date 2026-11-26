@@ -111,19 +111,19 @@ npm run docs:check
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.0 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.0 .
+docker build -t spark-control-center:1.6.2 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.2 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.2 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.2 .
 ```
 
 [Releases](https://github.com/ApolloMeridian/spark-application-webui/releases) 从 1.6.1 起包含四个镜像 TAR，以及 Spark Control Center 和专用 Kyuubi 实例的 Helm 包。镜像标签使用独立仓库名。对象存储与 SQL 网关默认关闭。
 
 ```bash
-docker load -i spark-control-center-1.6.0.tar
-docker load -i spark-control-center-backend-1.6.0.tar
-docker load -i spark-control-center-object-storage-1.6.0.tar
-docker load -i spark-control-center-sql-1.6.0.tar
+docker load -i spark-control-center-1.6.2.tar
+docker load -i spark-control-center-backend-1.6.2.tar
+docker load -i spark-control-center-object-storage-1.6.2.tar
+docker load -i spark-control-center-sql-1.6.2.tar
 ```
 
 ## Helm 部署
@@ -131,9 +131,9 @@ docker load -i spark-control-center-sql-1.6.0.tar
 Chart 默认使用真实 API 与 PostgreSQL 登录。对象存储、SQL 工作台和 OIDC 按需启用。端点和已有 Secret 引用集中在一个 values 文件，Mock 模式使用专用示例。
 
 ```bash
-helm show values ./spark-control-center-1.6.0.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.6.2.tgz > values-production.local.yaml
 
-helm upgrade --install spark-console ./spark-control-center-1.6.0.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.6.2.tgz \
   --namespace spark-console \
   --create-namespace \
   -f values-production.local.yaml

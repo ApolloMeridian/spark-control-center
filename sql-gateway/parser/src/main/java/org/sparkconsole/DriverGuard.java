@@ -17,6 +17,9 @@ import org.apache.spark.sql.catalyst.analysis.ResolvedNamespace;
 import org.apache.spark.sql.catalyst.analysis.ResolvedTable;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedTable;
 import org.apache.spark.sql.catalyst.parser.ParserInterface;
+import org.apache.spark.sql.catalyst.plans.logical.CallStatement;
+import org.apache.spark.sql.execution.command.ResetCommand;
+import org.apache.spark.sql.execution.command.SetCommand;
 import org.apache.spark.sql.catalyst.plans.logical.InsertIntoStatement;
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
 import org.apache.spark.sql.catalyst.plans.logical.MergeIntoTable;
@@ -58,13 +61,28 @@ public final class DriverGuard implements SparkSessionExtensionsProvider {
                         new Class<?>[]{ParserInterface.class}, (proxy, method, args) -> {
                             if (method.getName().equals("parsePlan")) {
                                 String statement = (String)args[0];
-                                if (statement.equals(READY)) return delegate.parsePlan("SELECT 'spark-console-driver-v4' AS version");
+                                if (statement.equals(READY)) return delegate.parsePlan("SELECT 'spark-console-driver-v5' AS version");
                                 if (statement.startsWith(INSTALL)) {
                                     DriverPolicy.install(session, statement.substring(INSTALL.length()));
                                     return delegate.parsePlan("SELECT 1");
                                 }
-                                authorize(session, statement);
+                                if (trustedProbe(statement)) return delegate.parsePlan(statement);
+                                var policy = DriverPolicy.forSession(session);
+                                if (!policy.accepts(statement)) throw DriverPolicy.denied();
                                 var parsed = delegate.parsePlan(statement);
+                                if (parsed instanceof CallStatement) {
+                                    if (!SqlGuard.procedureBinding((CallStatement)parsed).equals(policy.procedure())) throw DriverPolicy.denied();
+                                } else if (!policy.procedure().equals("-")) {
+                                    throw DriverPolicy.denied();
+                                }
+                                if (parsed instanceof SetCommand || parsed instanceof ResetCommand) SqlGuard.sessionSetting(parsed);
+                                if (parsed instanceof InsertIntoStatement) {
+                                    var insert = (InsertIntoStatement)parsed;
+                                    SqlGuard.checkInsert(insert);
+                                    if (insert.overwrite() && !"dynamic".equalsIgnoreCase(session.conf().get("spark.sql.sources.partitionOverwriteMode", "static"))) {
+                                        throw new IllegalArgumentException("Console SQL requires dynamic partition overwrite mode.");
+                                    }
+                                }
                                 if ((parsed instanceof MergeIntoTable || parsed instanceof InsertIntoStatement) &&
                                         !"false".equalsIgnoreCase(session.conf().get("spark.sql.iceberg.merge-schema", "false"))) {
                                     throw new IllegalArgumentException("Implicit Iceberg schema evolution is disabled for console SQL.");
@@ -80,8 +98,7 @@ public final class DriverGuard implements SparkSessionExtensionsProvider {
                                     var parts = ((UnresolvedTable)table).multipartIdentifier().iterator();
                                     var name = new StringJoiner(".");
                                     while (parts.hasNext()) {
-                                        var part = parts.next();
-                                        if (!part.matches("[a-z_][a-z0-9_-]{0,127}")) throw DriverPolicy.denied();
+                                        var part = SqlGuard.identifier(parts.next());
                                         name.add("`" + part + "`");
                                     }
                                     return delegate.parsePlan("DELETE FROM " + name);
@@ -118,9 +135,8 @@ public final class DriverGuard implements SparkSessionExtensionsProvider {
         return BoxedUnit.UNIT;
     }
 
-    private static void authorize(SparkSession session, String sql) {
-        if (sql.equals("SELECT 1") || SETTINGS.stream().anyMatch(key -> sql.equals("SET `" + key + "`"))) return;
-        if (!DriverPolicy.forSession(session).accepts(sql)) throw DriverPolicy.denied();
+    private static boolean trustedProbe(String sql) {
+        return sql.equals("SELECT 1") || SETTINGS.stream().anyMatch(key -> sql.equals("SET `" + key + "`"));
     }
 
     private static void requireCatalog(CatalogPlugin catalog) {

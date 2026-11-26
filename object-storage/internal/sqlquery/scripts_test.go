@@ -19,6 +19,32 @@ func TestSplitSparkScript(t *testing.T) {
 	}
 }
 
+func TestPlanningPositionInScript(t *testing.T) {
+	const source = "SELECT 1;\r\n  SELECT '🙂' BOGUS\r\nFROMM table_name"
+	parts, err := splitSQL(source)
+	if err != nil || len(parts) != 2 {
+		t.Fatalf("splitSQL = %v, %v", parts, err)
+	}
+	if line, column := planningPosition(source, parts[1], 1, 12); line != 2 || column != 15 {
+		t.Errorf("first line = %d:%d, want 2:15", line, column)
+	}
+	if line, column := planningPosition(source, parts[1], 2, 1); line != 3 || column != 1 {
+		t.Errorf("second line = %d:%d, want 3:1", line, column)
+	}
+}
+
+func TestRiskConfirmationMatchesStatementAndTarget(t *testing.T) {
+	risks := []statementRisk{{Kind: "purge", Resource: "polaris.qa.items"}}
+	for _, token := range []string{"1:purge:polaris.qa.items", "2:drop:polaris.qa.items", "2:purge:polaris.qa.other"} {
+		if checkRisks(risks, 2, []string{token}) == nil {
+			t.Errorf("accepted unrelated confirmation %q", token)
+		}
+	}
+	if err := checkRisks(risks, 2, []string{"2:purge:polaris.qa.items"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSQLRetentionDuration(t *testing.T) {
 	for value, want := range map[string]time.Duration{
 		"30s": 30 * time.Second, "10m": 10 * time.Minute, "4h": 4 * time.Hour, "1d": 24 * time.Hour,

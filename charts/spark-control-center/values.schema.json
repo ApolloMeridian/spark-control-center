@@ -53,10 +53,15 @@
           "properties": {
             "maxRows": { "type": "integer", "minimum": 1, "maximum": 100000 },
             "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
+            "metadataBytes": { "type": "integer", "minimum": 8388608, "maximum": 134217728 },
             "workers": { "type": "integer", "minimum": 1, "maximum": 8 },
             "queryTimeout": { "type": "string" },
             "resultTTL": { "type": "string" }
           }
+        },
+        "policy": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "enableOrphanFiles": { "type": "boolean" } }
         },
         "tls": { "type": "object", "properties": { "allowHTTP": { "type": "boolean" } } },
         "history": { "type": "object", "properties": { "retention": { "type": "string" } } },

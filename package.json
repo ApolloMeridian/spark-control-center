@@ -1,7 +1,7 @@
 {
   "name": "spark-control-center",
   "private": true,
-  "version": "1.6.1-patch-v3",
+  "version": "1.6.2",
   "type": "module",
   "scripts": {
     "docs:check": "node scripts/check-documentation.mjs",

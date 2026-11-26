@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -28,17 +29,18 @@ func scanQuery(row pgx.Row) (query, []string, error) {
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	var input struct {
-		SQL       string `json:"sql"`
-		RequestID string `json:"requestId"`
+		SQL               string   `json:"sql"`
+		RequestID         string   `json:"requestId"`
+		AcknowledgedRisks []string `json:"acknowledgedRisks"`
 	}
 	if !decode(w, r, &input) {
 		return
 	}
-	if len(input.SQL) > 32768 || strings.Contains(input.SQL, "${") || !uuidPattern.MatchString(input.RequestID) {
+	if len(input.SQL) > 32768 || strings.Contains(input.SQL, "${") || !uuidPattern.MatchString(input.RequestID) || len(input.AcknowledgedRisks) > 20 {
 		reply(w, 400, nil, "invalid SQL or request ID")
 		return
 	}
-	statements, err := splitStatements(input.SQL)
+	statements, err := splitSQL(input.SQL)
 	if err != nil {
 		s.recordDenied(r.Context(), x, input.RequestID, fingerprint(input.SQL), statementPlan{}, failedDuring("planning", err))
 		reply(w, 400, nil, err.Error())
@@ -50,16 +52,12 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	plan := statementPlan{Kind: "script"}
 	ids := []string{}
 	var policy string
+	var risks []statementRisk
 	if len(statements) == 1 {
-		plan, err = s.planStatement(ctx, statements[0], planningContext{})
+		plan, err = s.planStatement(ctx, statements[0].text, planningContext{})
 		if err != nil {
 			s.recordDenied(ctx, x, input.RequestID, hash, plan, failedDuring("planning", err))
-			status := 503
-			var parseErr parseFailure
-			if errors.As(err, &parseErr) {
-				status = parseErr.status
-			}
-			reply(w, status, nil, err.Error())
+			replyPlanningFailure(w, input.SQL, statements[0], 1, err)
 			return
 		}
 		ids, err = s.authorize(ctx, x, plan.Access)
@@ -68,12 +66,36 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 			reply(w, 403, nil, err.Error())
 			return
 		}
+		risks = numberedRisks(plan.Risks, 1)
 	} else {
+		scope := planningContext{tempViews: map[string][]objectAccess{}}
+		for i, part := range statements {
+			step, err := s.clients.parse(ctx, part.text, scope)
+			if err != nil {
+				failure := fmt.Errorf("Statement %d: %w", i+1, err)
+				s.recordDenied(ctx, x, input.RequestID, hash, step, failedDuring("planning", failure))
+				replyPlanningFailure(w, input.SQL, part, i+1, failure)
+				return
+			}
+			risks = append(risks, numberedRisks(step.Risks, i+1)...)
+			scope.apply(step)
+		}
+		plan.Risks = risks
 		policy, err = s.policyVersion(ctx, x)
 		if err != nil {
 			reply(w, 503, nil, "SQL permissions unavailable")
 			return
 		}
+	}
+	acknowledged := make([]string, 0, len(risks))
+	for _, risk := range risks {
+		if !slices.Contains(input.AcknowledgedRisks, risk.token()) {
+			reply(w, http.StatusConflict, map[string]any{
+				"code": "SQL_RISK_CONFIRMATION_REQUIRED", "message": "Confirm the listed SQL operations to continue", "risks": risks,
+			}, "")
+			return
+		}
+		acknowledged = append(acknowledged, risk.token())
 	}
 	names, write := plan.resources()
 	tx, err := s.db.Begin(ctx)
@@ -112,8 +134,8 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 429, nil, "query queue is full")
 		return
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version)
-		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version,acknowledged_risks)
+		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy, acknowledged).Scan(&id)
 	if err == nil {
 		event := sqlAuditDetails{RequestFingerprint: hash, State: "queued", Plan: plan}
 		if len(statements) > 1 {
@@ -130,6 +152,20 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	}
 	s.notify()
 	reply(w, 202, map[string]string{"id": id}, "")
+}
+
+func replyPlanningFailure(w http.ResponseWriter, source string, part sqlSegment, ordinal int, err error) {
+	status := planningStatus(err)
+	var failure parseFailure
+	if status != http.StatusBadRequest || !errors.As(err, &failure) {
+		reply(w, status, nil, err.Error())
+		return
+	}
+	line, column := planningPosition(source, part, failure.line, failure.column)
+	reply(w, status, map[string]any{
+		"message": err.Error(),
+		"error":   map[string]any{"class": "PARSE_SYNTAX_ERROR", "statement": ordinal, "line": line, "column": column},
+	}, "")
 }
 
 func (s *Server) recordDenied(ctx context.Context, x user, id, hash string, plan statementPlan, failure error) {
@@ -187,6 +223,9 @@ func (plan statementPlan) description() string {
 	}
 	if plan.Operation != "" {
 		items = append(items, "icebergOperation="+plan.Operation)
+	}
+	for _, risk := range plan.Risks {
+		items = append(items, "risk="+risk.token())
 	}
 	for _, ref := range plan.References {
 		items = append(items, "reference."+ref.Kind+"="+ref.Value)
@@ -358,11 +397,12 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request, x user) {
 }
 
 type work struct {
-	q      query
-	x      user
-	SQL    string
-	UUIDs  []string
-	Policy string
+	q                 query
+	x                 user
+	SQL               string
+	UUIDs             []string
+	Policy            string
+	AcknowledgedRisks []string
 }
 
 func (s *Server) claim(ctx context.Context) (work, error) {
@@ -393,8 +433,8 @@ func (s *Server) claim(ctx context.Context) (work, error) {
 	  ORDER BY q.created_at LIMIT 1 FOR UPDATE SKIP LOCKED
 	) UPDATE console_sql_queries q SET state='running',started_at=now(),worker_deadline=now()+interval '20 seconds'
 	  FROM next WHERE q.id=next.id
-	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version`, s.cfg.Workers).Scan(
-		&job.q.ID, &job.x.Tenant, &job.x.ID, &job.x.Name, &job.SQL, &job.q.Tables, &job.UUIDs, &job.q.Catalog, &job.q.Write, &job.q.Plan, &job.Policy)
+	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version,q.acknowledged_risks`, s.cfg.Workers).Scan(
+		&job.q.ID, &job.x.Tenant, &job.x.ID, &job.x.Name, &job.SQL, &job.q.Tables, &job.UUIDs, &job.q.Catalog, &job.q.Write, &job.q.Plan, &job.Policy, &job.AcknowledgedRisks)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return work{}, err
 	}

@@ -117,19 +117,19 @@ Build images without a registry prefix:
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.0 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.0 .
+docker build -t spark-control-center:1.6.2 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.2 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.2 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.2 .
 ```
 
 [Releases](https://github.com/ApolloMeridian/spark-application-webui/releases) from 1.6.1 contain four image TAR archives plus Helm packages for Spark Control Center and its dedicated Kyuubi instance. Image tags use unqualified repository names. The console chart defaults both plugin deployments to disabled.
 
 ```bash
-docker load -i spark-control-center-1.6.0.tar
-docker load -i spark-control-center-backend-1.6.0.tar
-docker load -i spark-control-center-object-storage-1.6.0.tar
-docker load -i spark-control-center-sql-1.6.0.tar
+docker load -i spark-control-center-1.6.2.tar
+docker load -i spark-control-center-backend-1.6.2.tar
+docker load -i spark-control-center-object-storage-1.6.2.tar
+docker load -i spark-control-center-sql-1.6.2.tar
 ```
 
 ## Helm deployment
@@ -137,9 +137,9 @@ docker load -i spark-control-center-sql-1.6.0.tar
 Chart defaults use the real API and PostgreSQL login. Configure endpoints and existing Secrets in one file. Object storage, SQL and OIDC are opt-in. Use the dedicated example for mock mode.
 
 ```bash
-helm show values ./spark-control-center-1.6.0.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.6.2.tgz > values-production.local.yaml
 
-helm upgrade --install spark-console ./spark-control-center-1.6.0.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.6.2.tgz \
   --namespace spark-console \
   --create-namespace \
   -f values-production.local.yaml

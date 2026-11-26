@@ -130,8 +130,12 @@ spec:
               value: {{ $sql.limits.maxRows | quote }}
             - name: SQL_MAX_BYTES
               value: {{ $sql.limits.maxBytes | int64 | quote }}
+            - name: SQL_METADATA_MAX_BYTES
+              value: {{ $sql.limits.metadataBytes | int64 | quote }}
             - name: SQL_WORKERS
               value: {{ $sql.limits.workers | quote }}
+            - name: SQL_ENABLE_ORPHAN_FILES
+              value: {{ $sql.policy.enableOrphanFiles | quote }}
             - name: SQL_QUERY_TIMEOUT
               value: {{ $sql.limits.queryTimeout | quote }}
             - name: SQL_RESULT_TTL

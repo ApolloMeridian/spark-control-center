@@ -5,11 +5,18 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import { apiUrl } from "../runtimeConfig";
+import { formatTimestamp } from "../utils";
+
+export class SqlRequestError extends Error {
+  constructor(readonly status: number, readonly payload: Record<string, unknown>, message: string) {
+    super(message);
+  }
+}
 
 export async function sqlRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(apiUrl("/v1/sql" + path), { ...options, credentials: "same-origin" });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.message ?? response.statusText);
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new SqlRequestError(response.status, data ?? {}, data?.message ?? response.statusText);
   return data as T;
 }
 
@@ -22,7 +29,65 @@ type Metadata = {
   versions?: { "version-id": number; "schema-id": number }[];
   comment?: string;
   schemas: Schema[];
+  "format-version"?: number;
+  "current-snapshot"?: Snapshot | null;
 };
+type Snapshot = {
+  "snapshot-id": string;
+  "timestamp-ms": number;
+  operation?: string;
+  summary: Record<string, string>;
+  refs?: string[] | null;
+};
+type SnapshotPage = { snapshots: Snapshot[]; hasNext: boolean };
+
+function TableSnapshots({ name, en }: { name: string; en: boolean }) {
+  const [page, setPage] = useState(1);
+  const [attempt, retry] = useState(0);
+  const [data, setData] = useState<SnapshotPage>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ name, page: String(page) });
+    setData(undefined);
+    setFailed(false);
+    void sqlRequest<SnapshotPage>(`/table/snapshots?${params}`, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setData(result); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [name, page, attempt]);
+  if (failed) return <Button size="small" onClick={() => retry(attempt + 1)}>{en ? "Retry snapshots" : "重试加载快照"}</Button>;
+  if (!data) return <Spin size="small" />;
+  if (!data.snapshots.length && page === 1) return <Typography.Text type="secondary">{en ? "No snapshots" : "暂无快照"}</Typography.Text>;
+  return <Space direction="vertical" className="sql-full-width" size="small">
+    {data.snapshots.map((item) => <div key={item["snapshot-id"]} className="sql-snapshot">
+      <Typography.Text code copyable>{item["snapshot-id"]}</Typography.Text>
+      <Typography.Text type="secondary">{formatTimestamp(new Date(item["timestamp-ms"]))} {item.operation}</Typography.Text>
+      {item.refs?.length ? <Typography.Text ellipsis={{ tooltip: item.refs.join(", ") }}>{item.refs.join(", ")}</Typography.Text> : null}
+    </div>)}
+    <Space>
+      <Button size="small" disabled={page === 1} onClick={() => setPage(page - 1)}>{en ? "Previous" : "上一页"}</Button>
+      <Button size="small" disabled={!data.hasNext} onClick={() => setPage(page + 1)}>{en ? "Next" : "下一页"}</Button>
+    </Space>
+  </Space>;
+}
+
+function TableMetadata({ data, name, en }: { data: Metadata; name: string; en: boolean }) {
+  const [showSnapshots, setShowSnapshots] = useState(false);
+  const current = data["current-snapshot"];
+  return <Space direction="vertical" className="sql-full-width" size="small">
+    {data["format-version"] ? <Typography.Text type="secondary">{en ? "Iceberg format" : "Iceberg 格式"} v{data["format-version"]}</Typography.Text> : null}
+    {current && <div className="sql-snapshot">
+      <Typography.Text type="secondary">{en ? "Current snapshot" : "当前快照"}</Typography.Text>
+      <Typography.Text code copyable>{current["snapshot-id"]}</Typography.Text>
+      {current.summary["total-records"] != null && <Typography.Text type="secondary">{en ? "Rows" : "总行数"} {current.summary["total-records"]}</Typography.Text>}
+    </div>}
+    <Button size="small" onClick={() => setShowSnapshots(!showSnapshots)} aria-expanded={showSnapshots}>
+      {showSnapshots ? (en ? "Hide snapshots" : "隐藏快照") : (en ? "Show snapshots" : "查看快照")}
+    </Button>
+    {showSnapshots && <TableSnapshots name={name} en={en} />}
+  </Space>;
+}
 type Generate = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DDL";
 const generated: Generate[] = ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DDL"];
 const icons = { catalog: DatabaseOutlined, namespace: FolderOutlined, table: TableOutlined, view: EyeOutlined };
@@ -247,6 +312,7 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
     {metadata && selected && <div className="sql-schema">
       <Typography.Text ellipsis={{ tooltip: selected.name }} strong>{selected.name}</Typography.Text>
       {metadata.comment && <Typography.Paragraph type="secondary">{metadata.comment}</Typography.Paragraph>}
+      {selected.kind === "table" && <TableMetadata key={`${selected.name}:${metadataVersion}`} data={metadata} name={selected.name} en={en} />}
       {fields.map((field) => <Space className="sql-schema-field" key={field.name}>
         <Typography.Text ellipsis={{ tooltip: field.name }}>{field.name}</Typography.Text>
         <Typography.Text ellipsis={{ tooltip: true }} type="secondary">{typeof field.type === "string" ? field.type : JSON.stringify(field.type)}</Typography.Text>
