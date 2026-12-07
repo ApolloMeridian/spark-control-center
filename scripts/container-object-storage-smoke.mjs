@@ -739,6 +739,16 @@ try {
   const records = await api("/object-storage/operations");
   assert.equal(records.filter((x) => x.action === "UPLOAD").length, 6);
   assert.equal(records.filter((x) => x.action === "DOWNLOAD").length, 6);
+  const viewerDownload = await fetch(
+    `${origin}/api/v1/object-storage/download${obj("team/a/config.yaml")}`,
+    { headers: { Cookie: viewerCookie } },
+  );
+  assert.equal(viewerDownload.status, 200);
+  assert((await viewerDownload.arrayBuffer()).byteLength > 0);
+  await wait(async () => (await api("/object-storage/operations")).some(
+    (entry) => entry.user === "qa-viewer" && entry.tenantId === "viewer" &&
+      entry.key === "team/a/config.yaml" && entry.action === "DOWNLOAD" && entry.result === "succeeded",
+  ));
   await api(
     "/object-storage/policies",
     "POST",

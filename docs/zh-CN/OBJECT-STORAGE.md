@@ -101,6 +101,7 @@ kubectl -n spark-console create configmap spark-console-storage-wif \
 ## 审计、网络和无状态
 
 - 记录 UPLOAD、DOWNLOAD、CREATE、EDIT、DELETE、COPY、POLICY_CHANGE；每次下载始终记录一行并在流传输结束后更新结果（表示服务端传输结果，不保证客户端已落盘），旧 audit.downloads 配置不再关闭审计。不记录刷新、预览或每个分片。上传仅一个审计行，通过 pending/succeeded/failed/cancelled/unknown 更新结果。
+- 管理员可以跨租户查看自己具备列目录或读取权限的桶和目录前缀，列表显示该范围内最近 200 条记录。每条记录显示操作发生时的租户。其他角色通过 API 只能在相同权限约束下查看当前租户中自己的记录。复制目标超出权限范围时会隐藏。主操作审计继续按租户和命名空间授权。
 - 文件内容不入 PostgreSQL。权限表和小型操作表使用现有核心数据库；可配置独立数据库凭证，但该账号仍必须能访问核心 local_users 表。第一版不支持完全隔离、没有身份表的独立数据库。
 - 审计默认保留 30 天，每分钟最多清理 1000 条插件旧记录，不触碰已有 Spark/工作流审计。权限表不按保留期删除。数据库不可用时拒绝新变更；中断后可能保留 pending/unknown，不宣称数据库与对象存储存在跨系统原子事务。
 - 不完整 S3 multipart 应在 bucket 配置生命周期清理。插件会主动取消正常取消的上传，但丢失票据、异常进程及过期会话仍需底层清理。

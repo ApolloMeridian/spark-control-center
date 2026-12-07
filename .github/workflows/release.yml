@@ -87,7 +87,11 @@ jobs:
           helm package charts/spark-control-center --destination release
           helm package charts/kyuubi --version "0.1.0-scc.${{ steps.version.outputs.value }}" --destination release
           test -f "release/kyuubi-0.1.0-scc.${{ steps.version.outputs.value }}.tgz"
-          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 6
+          guard_container=$(docker create "spark-control-center-sql:${{ steps.version.outputs.value }}")
+          trap 'docker rm "$guard_container" >/dev/null' EXIT
+          docker cp "$guard_container:/app/sql-guard.jar" "release/spark-console-sql-guard-${{ steps.version.outputs.value }}.jar"
+          test -s "release/spark-console-sql-guard-${{ steps.version.outputs.value }}.jar"
+          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 7
 
       - name: Create or update GitHub Release
         env:
@@ -100,9 +104,9 @@ jobs:
             if [[ -f "${notes_file}" ]]; then
               gh release edit "${GITHUB_REF_NAME}" --title "Spark Control Center ${GITHUB_REF_NAME}" --notes-file "${notes_file}"
             fi
-            gh release upload "${GITHUB_REF_NAME}" release/*.tar release/*.tgz --clobber
+            gh release upload "${GITHUB_REF_NAME}" release/*.tar release/*.tgz release/*.jar --clobber
           elif [[ -f "${notes_file}" ]]; then
-            gh release create "${GITHUB_REF_NAME}" release/*.tar release/*.tgz --verify-tag --title "Spark Control Center ${GITHUB_REF_NAME}" --notes-file "${notes_file}"
+            gh release create "${GITHUB_REF_NAME}" release/*.tar release/*.tgz release/*.jar --verify-tag --title "Spark Control Center ${GITHUB_REF_NAME}" --notes-file "${notes_file}"
           else
-            gh release create "${GITHUB_REF_NAME}" release/*.tar release/*.tgz --verify-tag --title "Spark Control Center ${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${GITHUB_REF_NAME}" release/*.tar release/*.tgz release/*.jar --verify-tag --title "Spark Control Center ${GITHUB_REF_NAME}" --generate-notes
           fi

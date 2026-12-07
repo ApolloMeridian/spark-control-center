@@ -23,7 +23,7 @@ func TestBootstrapActionChangesDoNotAuditNoopsOrRestoreRevokedRights(t *testing.
 	if err != nil || len(grants) != 1 || contains(grants[0].Actions, "delete") {
 		t.Fatal("bootstrap broadened existing actions", grants, err)
 	}
-	operations, err := s.Operations(ctx, u)
+	operations, err := s.Operations(ctx, u, grants)
 	if err != nil || len(operations) != 1 {
 		t.Fatal("no-op bootstrap created misleading audit", operations, err)
 	}

@@ -105,6 +105,7 @@ export interface StorageGrant {
 export interface StorageOperation {
   id: string;
   user: string;
+  tenantId: string;
   action: string;
   connection: string;
   bucket: string;
@@ -432,6 +433,7 @@ function saveFixture(t: StorageTarget, action: string, target = "") {
   audits.unshift({
     id: crypto.randomUUID(),
     user: current?.username || "",
+    tenantId: current?.tenantId || "default",
     action,
     connection: t.connection,
     bucket: t.bucket,

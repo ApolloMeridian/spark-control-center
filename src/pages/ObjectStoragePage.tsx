@@ -472,13 +472,16 @@ export default function ObjectStoragePage() {
       void message.error(report(e));
     }
   };
+  const loadOperations = async () => {
+    try {
+      setOperations(await service.operations());
+    } catch (e) {
+      void message.error(report(e));
+    }
+  };
   useEffect(() => {
     if (tab === "permissions") void loadPolicies();
-    if (tab === "audit")
-      void service
-        .operations()
-        .then(setOperations)
-        .catch((e) => message.error(report(e)));
+    if (tab === "audit") void loadOperations();
   }, [tab, session?.id]);
   const roots =
     info?.connections.flatMap((c) =>
@@ -1082,18 +1085,14 @@ export default function ObjectStoragePage() {
                             "Records uploads, downloads, creates, edits, deletes, copies and policy changes; not browsing or individual parts.",
                           )}
                         </Typography.Paragraph>
-                        <Button
-                          onClick={() =>
-                            void service.operations().then(setOperations)
-                          }
-                        >
+                        <Button onClick={() => void loadOperations()}>
                           {text("刷新", "Refresh")}
                         </Button>
                         <Table
                           rowKey="id"
                           size="small"
                           dataSource={operations}
-                          scroll={{ x: 900 }}
+                          scroll={{ x: 1040 }}
                           columns={[
                             {
                               title: text("时间", "Time"),
@@ -1105,6 +1104,12 @@ export default function ObjectStoragePage() {
                               title: text("操作人", "User"),
                               dataIndex: "user",
                               width: 140,
+                            },
+                            {
+                              title: text("租户 ID", "Tenant ID"),
+                              dataIndex: "tenantId",
+                              width: 140,
+                              render: (v?: string) => v || "—",
                             },
                             {
                               title: text("操作", "Action"),

@@ -19,6 +19,7 @@ type Store struct{ Pool *pgxpool.Pool }
 type Operation struct {
 	ID         string    `json:"id"`
 	User       string    `json:"user"`
+	Tenant     string    `json:"tenantId"`
 	Action     string    `json:"action"`
 	Connection string    `json:"connection"`
 	Bucket     string    `json:"bucket"`
@@ -191,16 +192,34 @@ func (s *Store) Clean(ctx context.Context, days int) error {
 	_, e = s.Pool.Exec(ctx, `WITH stale AS (SELECT id FROM object_storage_operations WHERE result='pending' AND created_at<now()-interval '25 hours' ORDER BY created_at LIMIT 1000) UPDATE object_storage_operations SET result='unknown',finished_at=now() WHERE id IN(SELECT id FROM stale)`)
 	return e
 }
-func (s *Store) Operations(ctx context.Context, u Identity) ([]Operation, error) {
-	rows, e := s.Pool.Query(ctx, `SELECT id,username,action,connection_id,bucket,object_key,target_key,result,created_at FROM object_storage_operations WHERE tenant_id=$1 AND ($2='admin' OR user_id=$3) ORDER BY created_at DESC LIMIT 200`, u.Tenant, u.Role, u.ID)
+func (s *Store) Operations(ctx context.Context, u Identity, grants []Grant) ([]Operation, error) {
+	connections, buckets, prefixes := []string{}, []string{}, []string{}
+	for _, g := range grants {
+		if g.UserID == u.ID && g.Tenant == u.Tenant && ValidPrefix(g.Prefix) &&
+			(contains(g.Actions, "list") || contains(g.Actions, "read")) {
+			connections = append(connections, g.Connection)
+			buckets = append(buckets, g.Bucket)
+			prefixes = append(prefixes, g.Prefix)
+		}
+	}
+	out := []Operation{}
+	if len(prefixes) == 0 {
+		return out, nil
+	}
+	// Apply the viewer's storage scope before the limit so unrelated activity cannot hide visible records.
+	rows, e := s.Pool.Query(ctx, `SELECT id,username,tenant_id,action,connection_id,bucket,object_key,target_key,result,created_at
+		FROM object_storage_operations AS operation
+		WHERE ($1 OR (tenant_id=$2 AND user_id=$3)) AND EXISTS (
+			SELECT 1 FROM unnest($4::text[], $5::text[], $6::text[]) AS scope(connection_id,bucket,prefix)
+			WHERE scope.connection_id=operation.connection_id AND scope.bucket=operation.bucket AND starts_with(operation.object_key,scope.prefix)
+		) ORDER BY created_at DESC,id DESC LIMIT 200`, u.Role == "admin", u.Tenant, u.ID, connections, buckets, prefixes)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
-	out := []Operation{}
 	for rows.Next() {
 		var x Operation
-		if e = rows.Scan(&x.ID, &x.User, &x.Action, &x.Connection, &x.Bucket, &x.Key, &x.Target, &x.Result, &x.Created); e != nil {
+		if e = rows.Scan(&x.ID, &x.User, &x.Tenant, &x.Action, &x.Connection, &x.Bucket, &x.Key, &x.Target, &x.Result, &x.Created); e != nil {
 			return nil, e
 		}
 		out = append(out, x)

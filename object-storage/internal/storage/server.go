@@ -80,16 +80,17 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /v1/policies", s.savePolicy)
 	api.HandleFunc("DELETE /v1/policies/{id}", s.deletePolicy)
 	api.HandleFunc("GET /v1/operations", func(w http.ResponseWriter, r *http.Request) {
-		items, e := s.Store.Operations(r.Context(), who(r).User)
-		if e == nil {
-			visible := []Operation{}
-			u := who(r)
-			for _, x := range items {
-				if Allows(u.User, u.Grants, x.Connection, x.Bucket, x.Key, "list") || Allows(u.User, u.Grants, x.Connection, x.Bucket, x.Key, "read") {
-					visible = append(visible, x)
+		u := who(r)
+		items, e := s.Store.Operations(r.Context(), u.User, u.Grants)
+		for i := range items {
+			item := &items[i]
+			if item.Action == "COPY" {
+				bucket, key, ok := strings.Cut(item.Target, "/")
+				if !ok || (!Allows(u.User, u.Grants, item.Connection, bucket, key, "list") &&
+					!Allows(u.User, u.Grants, item.Connection, bucket, key, "read")) {
+					item.Target = ""
 				}
 			}
-			items = visible
 		}
 		s.respond(w, items, e)
 	})

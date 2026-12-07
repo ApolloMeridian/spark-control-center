@@ -23,18 +23,18 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.2)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.2.jar
+guard_container=$(docker create spark-control-center-sql:1.6.3)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.2.jar \
+mc cp ./spark-console-sql-guard-1.6.3.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.2.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```

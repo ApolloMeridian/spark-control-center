@@ -14,7 +14,7 @@ import (
 func TestCrossTenantPolicyManagementPreservesDataBoundaries(t *testing.T) {
 	store := dbFixture(t)
 	ctx := context.Background()
-	_, err := store.Pool.Exec(ctx, `INSERT INTO tenants VALUES('admin','Administrators','{"objectStorage":true}'),('viewer','Viewers','{"objectStorage":false}'); UPDATE local_users SET tenant_id='admin' WHERE id='admin'; UPDATE local_users SET tenant_id='viewer' WHERE id='viewer'; INSERT INTO local_users(id,tenant_id,role,username) VALUES('limited','admin','admin','limited'),('disabled','default','viewer','disabled'); UPDATE local_users SET disabled=true WHERE id='disabled'`)
+	_, err := store.Pool.Exec(ctx, `INSERT INTO tenants VALUES('admin','Administrators','{"objectStorage":true}'),('viewer','Viewers','{"objectStorage":false}'); UPDATE local_users SET tenant_id='admin' WHERE id='admin'; UPDATE local_users SET tenant_id='viewer' WHERE id='viewer'; INSERT INTO local_users(id,tenant_id,role,username) VALUES('limited','admin','admin','limited'),('peer','admin','admin','peer'),('disabled','default','viewer','disabled'); UPDATE local_users SET disabled=true WHERE id='disabled'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,12 +48,18 @@ func TestCrossTenantPolicyManagementPreservesDataBoundaries(t *testing.T) {
 	policies := func(user string) struct {
 		Grants []Grant
 		Users  []PolicyUser
-	} { w := send(user, "admin", "GET", "/v1/policies", ""); assertStatus(w, 200); var p struct {
-		Grants []Grant
-		Users  []PolicyUser
-	}; if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
-		t.Fatal(err)
-	}; return p }
+	} {
+		w := send(user, "admin", "GET", "/v1/policies", "")
+		assertStatus(w, 200)
+		var p struct {
+			Grants []Grant
+			Users  []PolicyUser
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
 	p := policies("admin")
 	found := false
 	for _, u := range p.Users {
@@ -86,6 +92,56 @@ func TestCrossTenantPolicyManagementPreservesDataBoundaries(t *testing.T) {
 		t.Fatal("grant not bound to target tenant", grant)
 	}
 	assertStatus(send("viewer", "viewer", "GET", "/v1/text?connection=demo&bucket=bucket&key=team/a/file.txt", ""), 200)
+	assertStatus(send("admin", "admin", "POST", "/v1/policies", strings.Replace(body, `"userId":"viewer"`, `"userId":"peer"`, 1)), 200)
+	download := "/v1/download?connection=demo&bucket=bucket&key=team/a/file.txt"
+	for user, tenant := range map[string]string{"viewer": "viewer", "peer": "admin"} {
+		w := send(user, tenant, "GET", download, "")
+		assertStatus(w, 200)
+		if w.Body.String() != "hello" {
+			t.Fatalf("unexpected download body for %s: %s", user, w.Body.String())
+		}
+	}
+	var downloads int
+	if err = store.Pool.QueryRow(ctx, `SELECT count(*) FROM object_storage_operations
+		WHERE action='DOWNLOAD' AND result='succeeded' AND ((user_id='viewer' AND tenant_id='viewer') OR (user_id='peer' AND tenant_id='admin'))`).Scan(&downloads); err != nil || downloads != 2 {
+		t.Fatalf("downloads did not persist with actor tenant: %d, %v", downloads, err)
+	}
+	if _, err = store.Pool.Exec(ctx, `INSERT INTO object_storage_operations(id,user_id,tenant_id,username,action,connection_id,bucket,object_key,target_key,result,created_at)
+		VALUES('cross-tenant-copy','viewer','viewer','viewer','COPY','demo','bucket','team/a/file.txt','bucket/team/ab/private.txt','succeeded',now());
+		INSERT INTO object_storage_operations(id,user_id,tenant_id,username,action,connection_id,bucket,object_key,result,created_at)
+		SELECT 'unrelated-'||id,'other','other','other','EDIT','demo','bucket','team/ab/private.txt','succeeded',now() FROM generate_series(1,201) AS id`); err != nil {
+		t.Fatal(err)
+	}
+	operations := func(user, tenant string) []Operation {
+		t.Helper()
+		w := send(user, tenant, "GET", "/v1/operations", "")
+		assertStatus(w, 200)
+		var ops []Operation
+		if err := json.Unmarshal(w.Body.Bytes(), &ops); err != nil {
+			t.Fatal(err)
+		}
+		return ops
+	}
+	seen := map[string]string{}
+	copyVisible := false
+	for _, op := range operations("admin", "admin") {
+		if strings.HasPrefix(op.Key, "team/ab/") || strings.Contains(op.Target, "team/ab/") {
+			t.Fatalf("protected object leaked into audit: %+v", op)
+		}
+		if op.Action == "DOWNLOAD" {
+			seen[op.User] = op.Tenant
+		}
+		copyVisible = copyVisible || (op.ID == "cross-tenant-copy" && op.Target == "")
+	}
+	if seen["viewer"] != "viewer" || seen["peer"] != "admin" || !copyVisible {
+		t.Fatalf("missing in-scope audit records: downloads=%v copy=%t", seen, copyVisible)
+	}
+	if ops := operations("viewer", "viewer"); len(ops) != 2 || ops[0].User != "viewer" || ops[1].User != "viewer" {
+		t.Fatalf("viewer audit exposed another user's operations: %+v", ops)
+	}
+	if ops := operations("other", "other"); len(ops) != 0 {
+		t.Fatalf("audit exposed without a storage grant: %+v", ops)
+	}
 	assertStatus(send("viewer", "viewer", "GET", "/v1/text?connection=demo&bucket=bucket&key=team/ab/private.txt", ""), 403)
 	assertStatus(send("viewer", "viewer", "GET", "/v1/policies", ""), 403)
 	assertStatus(send("viewer", "viewer", "POST", "/v1/policies", body), 403)
@@ -153,7 +209,8 @@ func TestCrossTenantPolicyManagementPreservesDataBoundaries(t *testing.T) {
 	assertStatus(send("admin", "admin", "DELETE", "/v1/policies/"+moved.ID, ""), 200)
 	assertStatus(send("admin", "admin", "DELETE", "/v1/policies/"+grant.ID, ""), 200)
 	var count int
-	if err = store.Pool.QueryRow(ctx, `SELECT count(*) FROM object_storage_operations WHERE username='admin' AND tenant_id='admin' AND NULLIF(target_key,'')::jsonb->>'userId'='viewer'`).Scan(&count); err != nil || count != 4 {
+	if err = store.Pool.QueryRow(ctx, `SELECT count(*) FROM object_storage_operations WHERE username='admin' AND tenant_id='admin'
+		AND CASE WHEN action='POLICY_CHANGE' THEN NULLIF(target_key,'')::jsonb->>'userId' END='viewer'`).Scan(&count); err != nil || count != 4 {
 		t.Fatal("cross-tenant audit attribution", count, err)
 	}
 	if err = store.Pool.QueryRow(ctx, `SELECT count(*) FROM object_storage_grants WHERE user_id='viewer'`).Scan(&count); err != nil || count != 0 {
