@@ -1,25 +1,76 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "antd";
 import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "./i18n";
 import SqlPage from "./pages/SqlPage";
+import { icebergMaintenanceSQL } from "./components/SqlCatalog";
+import { minimalPermissions } from "./permissions";
+import type { UserAccount } from "./types";
 
-vi.mock("./auth", () => ({ useAuth: () => ({ session: null }) }));
+const auth = vi.hoisted(() => ({ session: null as UserAccount | null }));
+vi.mock("./auth", () => ({ useAuth: () => auth }));
 vi.mock("./components/SqlEditor", async () => {
   const { forwardRef } = await import("react");
-  return { default: forwardRef(function MockEditor() { return <textarea aria-label="SQL" />; }) };
+  return { default: forwardRef(function MockEditor({ value, onChange }: { value: string; onChange: (text: string) => void }, _ref) {
+    return <textarea aria-label="SQL" value={value} onChange={(event) => onChange(event.target.value)} />;
+  }) };
 });
 
 afterEach(() => {
+  auth.session = null;
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   localStorage.clear();
 });
 
+it("opens generated catalog SQL on a separate worksheet and preserves the existing text", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+  await act(async () => renderWorkspace());
+  await user.click(screen.getByRole("tab", { name: "Catalog changes" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Qualified resource" }), { target: { value: "polaris.test-ns" } });
+  await user.click(screen.getByRole("button", { name: "Insert SQL into editor" }));
+  expect(await screen.findByRole("textbox", { name: "SQL" })).toHaveValue("CREATE NAMESPACE `polaris`.`test-ns`;");
+  await user.click(screen.getByRole("tab", { name: /SQL 1/ }));
+  expect(screen.getByRole("textbox", { name: "SQL" })).toHaveValue("SELECT 1 AS result");
+}, 15000);
+
+it("can grant access to a table without expanding the catalog", async () => {
+  const user = userEvent.setup();
+  auth.session = {
+    id: "manager", tenantId: "admin", username: "manager", role: "admin", authSource: "local",
+    disabled: false, displayName: "Manager", email: "", namespaces: [], createdAt: "", updatedAt: "",
+    permissions: { ...minimalPermissions, sqlQuery: true, sqlManage: true },
+  };
+  const putGrant = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    if (path.endsWith("/grants")) {
+      if (init?.method === "PUT") putGrant(JSON.parse(String(init.body)));
+      return Response.json({ grants: [], users: [{ id: "reader", name: "Reader User", tenant: "admin" }] });
+    }
+    return Response.json([]);
+  }));
+  await act(async () => renderWorkspace());
+  await user.click(screen.getByRole("tab", { name: "Table grants" }));
+  await user.click(screen.getByRole("combobox", { name: "Grant user" }));
+  await user.click(await screen.findByText("Reader User (admin)", { exact: true, selector: ".ant-select-item-option-content" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Catalog resource" }), { target: { value: "polaris.hidden-ns.events" } });
+  await user.click(screen.getByRole("button", { name: "Save grant" }));
+  expect(putGrant).toHaveBeenCalledWith(expect.objectContaining({ userId: "reader", table: "polaris.hidden-ns.events", scope: "table" }));
+}, 15000);
+
+it("quotes the namespace and table in generated maintenance procedure arguments", () => {
+  expect(icebergMaintenanceSQL("polaris.events-ns.sales-table", "remove_orphan_files"))
+    .toContain("table => '`events-ns`.`sales-table`', dry_run => true");
+});
+
 function renderWorkspace() {
+  const getComputedStyle = window.getComputedStyle.bind(window);
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element) => getComputedStyle(element));
   localStorage.setItem("spark-console-locale", "en-US");
   render(
     <I18nProvider>
@@ -65,8 +116,6 @@ it("keeps the workspace usable when the selected namespace has no child namespac
 
 it("asks for risk confirmation and resubmits the same SQL and request ID with the acknowledged risk", async () => {
   const user = userEvent.setup();
-  const getComputedStyle = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) => getComputedStyle(element));
   const submissions: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), window.location.origin);

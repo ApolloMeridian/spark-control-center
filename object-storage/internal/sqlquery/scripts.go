@@ -266,9 +266,11 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 	var duration int64
 	columns, _ := json.Marshal(output.Columns)
 	err = tx.QueryRow(ctx, `UPDATE console_sql_queries step SET state=CASE WHEN parent.cancel_requested THEN 'cancelled' ELSE $3 END,
-		columns=$4,rows=$5,pages=$6,truncated=$7,message=$8,operation=$10,
+		columns=$4,rows=$5,pages=$6,truncated=$7,
+		message=CASE WHEN parent.cancel_requested THEN 'SQL statement cancelled' ELSE $8 END,operation=$10,
 		finished_at=now(),duration_ms=(extract(epoch FROM now()-step.started_at)*1000)::bigint,
-		error_class=$11,error_summary=$12,driver_log=$13,
+		error_class=CASE WHEN parent.cancel_requested THEN '' ELSE $11 END,
+		error_summary=CASE WHEN parent.cancel_requested THEN 'SQL statement cancelled' ELSE $12 END,driver_log=$13,
 		expires_at=CASE WHEN $3='succeeded' AND NOT parent.cancel_requested AND $4::jsonb<>'null'::jsonb
 			THEN now()+make_interval(secs=>$9) END,
 		cleanup_after=CASE WHEN $3<>'succeeded' OR parent.cancel_requested THEN now()+interval '30 seconds'

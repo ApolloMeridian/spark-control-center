@@ -27,6 +27,7 @@ ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS acknowledged_risks text
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS error_class text NOT NULL DEFAULT '';
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS error_summary text NOT NULL DEFAULT '';
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS driver_log text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS log_requested_until timestamptz;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS finished_at timestamptz;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS duration_ms bigint NOT NULL DEFAULT 0;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS statement_preview text NOT NULL DEFAULT '';

@@ -49,7 +49,7 @@ import scala.runtime.BoxedUnit;
 public final class DriverGuard implements SparkSessionExtensionsProvider {
     private static final String READY = "SELECT spark_console_guard_version()";
     private static final String HANDSHAKE = "SELECT spark_console_guard_handshake()";
-    private static final String VERSION = "spark-console-driver-v6";
+    private static final String VERSION = "spark-console-driver-v7";
     private static final String INSTALL = "SET " + DriverPolicy.TICKET + "=";
     private static final Set<String> COMPACTION_READ_OPTIONS = Set.of("path", "scan-task-set-id", "split-size", "file-open-cost");
     private static final Set<String> COMPACTION_WRITE_OPTIONS = Set.of("path", "rewritten-file-scan-task-set-id",

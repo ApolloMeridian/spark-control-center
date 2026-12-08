@@ -26,18 +26,18 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.3-dev1)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev1.jar
+guard_container=$(docker create spark-control-center-sql:1.6.3-dev2)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev2.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.3-dev1.jar \
+mc cp ./spark-console-sql-guard-1.6.3-dev2.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev2.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -60,14 +60,15 @@ Statement audit events include the target, authorization scope, statement finger
 
 Managed grants and recorded expiry times from `1.6.0-patch` carry forward using the same PostgreSQL database and Polaris configuration. For upgrades from the original `1.6.0`, regrant access to the new managed catalog.
 
-## Upgrade to 1.6.3-dev1
+## Upgrade to 1.6.3-dev2
 
-- Deploy the SQL gateway and Driver Guard v6 together and restart the dedicated Kyuubi engines. A single signed handshake verifies the session, catalog, and execution settings.
+- Deploy the SQL gateway and Driver Guard v7 together and restart the dedicated Kyuubi engines. A single signed handshake verifies the session, catalog, and execution settings.
 - `INSERT OVERWRITE` uses Spark's dynamic partition overwrite mode. On partitioned tables it replaces the partitions present in the input. Whole-table overwrite remains possible on unpartitioned tables. Every overwrite requires confirmation.
 - Orphan previews are available with the `previewOrphanFiles` grant. Physical deletion requires `sql.policy.enableOrphanFiles`, the `deleteOrphanFiles` grant, and confirmation.
 - Before queuing a script, the gateway checks the syntax and allowed operations of each statement. During execution it rechecks table identity and permissions. A failure stops subsequent statements and preserves committed changes.
 - The catalog form and sidebar generate DDL and maintenance SQL in the editor. History supports keyword, state, operation type, and time filters. SQL managers can review their tenant's history. Result data remains subject to the submitting user's current grants.
-- Worksheets retain drafts in the browser by user and tenant. Saved SQL scripts use PostgreSQL. Failed runs show a bounded, redacted excerpt from their Kyuubi operation log.
+- Worksheets retain drafts in the browser by user and tenant. Generated SQL opens in a new worksheet. Saved SQL scripts use PostgreSQL. Each run opens its own Kyuubi session. Submit dependent `USE`, `SET` and temporary-view statements together.
+- Expand **Spark operation log** on a running statement to start fetching its redacted Kyuubi log. A failed run also captures a bounded excerpt automatically. Excerpts preserve recent lines and error context within a 32 KiB budget.
 
 ## Iceberg maintenance SQL and permissions
 
@@ -102,11 +103,13 @@ The following actions are Spark Control Center grants. Polaris independently aut
 
 Procedure arguments use validated literals and a table qualified with its namespace. Orphan cleanup lists the managed table location through Iceberg FileIO and can use Polaris-vended credentials. The scope is bound to the table UUID, location and storage permissions. Delegate actions at the catalog, namespace or table level. On upgrade, Helm bootstrap administrators who still have the full original grant receive the new actions once.
 
+`expire_snapshots` and `remove_orphan_files` accept a timestamp, an ISO timestamp string, or a named cutoff such as `older_than => current_timestamp() - INTERVAL 4 DAYS`. Relative cutoffs use elapsed time and are resolved to UTC literals by the gateway. Physical orphan deletion requires a cutoff at least 72 hours old.
+
 Audit records include the Iceberg operation, requested references or snapshots, target table UUID, actor, outcome and duration. `engineSucceeded` distinguishes completed operations from result-page storage failures. When snapshot control procedures return the previous and updated snapshot IDs, the console preserves those IDs in `sqlDetails.outcome` after the result pages expire.
 
 Submission errors distinguish syntax (400), platform capability (422), authorization (403), required risk confirmation (409) and parser failure or unavailability (503). The editor marks syntax errors using the reported line and column when available. The API accepts the listed risks through `acknowledgedRisks`, using `statement:kind:resource` values. Confirmed risks are recorded in the SQL audit. These responses omit SQL text and upstream stack traces.
 
-Within a script, `SET` supports shuffle, AQE, time zone, ANSI, Iceberg write settings, and WAP. You can restate dynamic partition overwrite. WAP branch writes require `branchWrite`. Settings use exact key names and apply to the current run's session.
+Within a script, `SET` supports shuffle, AQE, time zone, ANSI, Iceberg write settings, and WAP. Byte-valued settings accept Spark suffixes such as `128m` and `64MB` within their configured bounds. You can restate dynamic partition overwrite. WAP branch writes require `branchWrite`. Settings use exact key names and apply to the current run's session.
 
 Open a table in the metadata sidebar to view its format, current snapshot and available record count. **Show snapshots** loads 50 snapshots per page in reverse chronological order. The metadata API also exposes schema, partition and sort evolution. All three endpoints require `metadataRead` and check table identity. `sql.limits.metadataBytes` limits the Polaris response to 32 MiB by default. API responses are capped at 512 KiB. Credential-related property values are redacted.
 

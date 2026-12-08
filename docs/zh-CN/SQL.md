@@ -26,18 +26,18 @@ Spark Control Center 通过认证的 Kyuubi REST 服务和加载 Driver Guard �
 发布包包含基于 Apache Kyuubi 1.11.1 的 Helm Chart，修复了容器 `args` 的模板。使用[独立部署示例](../../charts/kyuubi/examples/values-spark-console.yaml)，填写镜像、Polaris 和存储地址，在 `kyuubi-scc` 中准备所引用的 Secret。启用后，Chart 会创建 `kyuubi` ServiceAccount 和命名空间级 RBAC。Kyuubi REST 服务应只对控制台 SQL 网关开放。引擎命名空间应独立于普通 SparkApplication 的提交范围。
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.3-dev1)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev1.jar
+guard_container=$(docker create spark-control-center-sql:1.6.3-dev2)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev2.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.3-dev1.jar \
+mc cp ./spark-console-sql-guard-1.6.3-dev2.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 将同一份 JAR 放入 Kyuubi 镜像的 `/opt/kyuubi/jars/`，供 `ConsoleKyuubiAuth` 加载。将 `spark.jars` 改成上传位置对应的 S3A URI。Driver 需要读取此 JAR，并通过 Secret 获得 Polaris 凭证和引擎签名密钥。使用 GCS 时，staging 需要对应的 Hadoop GCS Connector 和 Workload Identity。
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev2.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -60,14 +60,15 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
 
 从 `1.6.0-patch` 升级时，保持 PostgreSQL 与 Polaris 配置一致可沿用授权和已有结果的过期时间。从正式版 `1.6.0` 升级时，需要在管理目录中重新授权。
 
-## 升级到 1.6.3-dev1
+## 升级到 1.6.3-dev2
 
-- 同时部署 SQL 网关和 Driver Guard v6，再重启专用 Kyuubi 的 Spark 引擎。网关以一次签名握手验证当前会话、Catalog 和执行配置。
+- 同时部署 SQL 网关和 Driver Guard v7，再重启专用 Kyuubi 的 Spark 引擎。网关以一次签名握手验证当前会话、Catalog 和执行配置。
 - `INSERT OVERWRITE` 使用 Spark 动态分区覆盖。对分区表，只替换输入数据涉及的分区。对非分区表，仍可覆盖全表。每次覆盖均需确认。
 - `previewOrphanFiles` 允许预览。实际删除需要开启 `sql.policy.enableOrphanFiles`、具备 `deleteOrphanFiles` 权限并确认风险。
 - 网关在脚本排队前检查每条语句的语法和能力范围，实际执行时重新校验表身份和权限。执行错误会中止后续语句，已提交的更改保留。
 - 目录表单和元数据侧栏可以将 DDL 或运维脚本放入编辑器。查询历史支持关键词、状态、类型、时间筛选和载入编辑器。SQL 管理员可以查看同租户历史，结果数据仍由提交者按当前授权访问。
-- 工作表草稿按用户和租户保存在浏览器中。收藏脚本保存在 PostgreSQL。失败详情可查看当前 Kyuubi 操作的脱敏日志摘录。
+- 工作表草稿按用户和租户保存在浏览器中，生成的 SQL 在新工作表打开。收藏脚本保存在 PostgreSQL。每次运行创建独立的 Kyuubi 会话，将有依赖的 `USE`、`SET` 和临时视图语句放在同一次提交中。
+- 运行中可展开「Spark 操作日志」查看当前语句的脱敏日志。失败时也会自动采集。摘录最多 32 KiB，保留最近的日志和异常上下文。
 
 ## Iceberg 运维 SQL 与权限
 
@@ -102,11 +103,13 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
 
 过程需要带命名空间的表名和经校验的字面量参数。孤儿文件清理通过 Iceberg FileIO 列举受管表路径，可使用 Polaris 下发的存储凭证。清理范围受表 UUID、表位置及平台存储权限约束。委派方式与现有表授权相同，支持在目录、命名空间或具体表授予这些动作。升级时，仅为仍保留完整初始授权的 Helm 管理员一次性添加新权限。
 
+`expire_snapshots` 和 `remove_orphan_files` 接受时间戳、ISO 时间戳字符串，以及 `older_than => current_timestamp() - INTERVAL 4 DAYS` 这样的命名参数。网关按实际经过时间计算并转换为 UTC 时间戳。实际删除孤儿文件要求截止时间至少早于当前时间 72 小时。
+
 审计记录 Iceberg 操作、请求的分支／标签或快照、受管表 UUID、操作者、执行结果与耗时。`engineSucceeded` 可以区分操作已经完成但结果页保存失败的情况。快照切换过程在返回前后快照 ID 时，服务端将这些 ID 一并保存到 `sqlDetails.outcome`，结果页到期后仍可查询审计。
 
 提交错误按语法错误（400）、平台限制（422）、缺少授权（403）、需要确认风险（409）和解析器不可用或内部失败（503）区分。解析器能提供行列号时，编辑器会标出出错位置。API 通过 `acknowledgedRisks` 接收 `语句序号:风险类型:资源` 格式的确认值。已确认的风险写入 SQL 审计。错误响应省略 SQL 原文和上游堆栈。
 
-同一脚本内可用 `SET` 调整 Shuffle、AQE、时区、ANSI、Iceberg 写入配置和 WAP。平台设置允许重复声明动态分区覆盖，分支写入还需要 `branchWrite`。参数名区分大小写，设置在当前执行会话内生效。
+同一脚本内可用 `SET` 调整 Shuffle、AQE、时区、ANSI、Iceberg 写入配置和 WAP。字节类参数支持 `128m`、`64MB` 等 Spark 单位，并保留原有数值限制。平台设置允许重复声明动态分区覆盖，分支写入还需要 `branchWrite`。参数名区分大小写，设置在当前执行会话内生效。
 
 在元数据侧栏打开表，可查看格式、当前快照和可用的记录数。点击「查看快照」后，按时间倒序每页读取 50 条。元数据接口还提供 Schema、分区和排序演进。三个接口均要求 `metadataRead` 并校验表身份。`sql.limits.metadataBytes` 默认将 Polaris 响应限制为 32 MiB，控制台的接口响应上限为 512 KiB。凭据相关属性值会被脱敏。
 

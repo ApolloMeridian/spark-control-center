@@ -73,7 +73,7 @@ function TableSnapshots({ name, en, onInsert }: { name: string; en: boolean; onI
       {item.refs?.length ? <Typography.Text ellipsis={{ tooltip: item.refs.join(", ") }}>{item.refs.join(", ")}</Typography.Text> : null}
       <Space wrap>
         <Button size="small" onClick={() => onInsert(`SELECT * FROM ${quoteRelation(name)} VERSION AS OF ${item["snapshot-id"]} LIMIT 100;`)}>VERSION AS OF</Button>
-        <Button size="small" onClick={() => onInsert(`CALL ${name.split(".")[0]}.system.rollback_to_snapshot(${sqlLiteral(name.split(".").slice(1).join("."))}, ${item["snapshot-id"]});`)}>{en ? "Generate rollback SQL" : "生成回滚 SQL"}</Button>
+        <Button size="small" onClick={() => onInsert(maintenanceCall(name, "rollback_to_snapshot", `, ${item["snapshot-id"]}`))}>{en ? "Generate rollback SQL" : "生成回滚 SQL"}</Button>
       </Space>
     </div>)}
     <Space>
@@ -138,16 +138,19 @@ const branch = (node: CatalogNode) => node.kind === "catalog" || node.kind === "
 const quote = (identifier: string) => "`" + identifier.replaceAll("`", "``") + "`";
 export const quoteRelation = (name: string) => name.split(".").map(quote).join(".");
 const sqlLiteral = (text: string) => "'" + text.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
+function maintenanceCall(name: string, action: string, options: string, named = false) {
+  const [catalog, ...table] = name.split(".");
+  return `CALL ${quote(catalog)}.system.${action}(${named ? "table => " : ""}${sqlLiteral(table.map(quote).join("."))}${options});`;
+}
 const maintenance = ["rewrite_data_files", "rewrite_manifests", "expire_snapshots", "remove_orphan_files", "snapshots", "files", "partitions"] as const;
 type Maintenance = (typeof maintenance)[number];
 export function icebergMaintenanceSQL(name: string, action: Maintenance) {
   if (action === "snapshots" || action === "files" || action === "partitions") {
     return `SELECT * FROM ${quoteRelation(name + "." + action)} LIMIT 100;`;
   }
-  const [catalogName, ...table] = name.split(".");
   const options = action === "remove_orphan_files" ? ", dry_run => true" :
     action === "expire_snapshots" ? ", older_than => current_timestamp() - INTERVAL 7 DAYS, retain_last => 2" : "";
-  return `CALL ${quote(catalogName)}.system.${action}(table => ${sqlLiteral(table.join("."))}${options});`;
+  return maintenanceCall(name, action, options, true);
 }
 export const SQL_RELATION_DRAG_TYPE = "application/x-spark-console-relation";
 

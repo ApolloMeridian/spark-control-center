@@ -15,19 +15,26 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const historyTypeField = `COALESCE(NULLIF(statement_type,''),CASE
+const historyTypeField = `CASE
+  WHEN statement_plan->>'statementType' IN ('SetCommand','ResetCommand','SetCatalogAndNamespace') THEN 'SESSION'
+  WHEN statement_plan->>'statementType'<>'CallStatement' AND COALESCE(statement_plan->>'Kind',statement_plan->>'kind')='metadata' THEN 'METADATA'
+  ELSE COALESCE(NULLIF(statement_type,''),CASE
   WHEN statement_count>1 THEN 'SCRIPT'
   WHEN statement_plan->>'statementType'='CallStatement' THEN 'MAINTENANCE'
   WHEN COALESCE(statement_plan->>'Kind',statement_plan->>'kind')='query' THEN 'SELECT'
+  WHEN COALESCE(statement_plan->>'Kind',statement_plan->>'kind')='metadata' THEN 'METADATA'
   WHEN statement_plan->>'statementType' IN ('InsertIntoStatement','DeleteFromTable','UpdateTable','MergeIntoTable','TruncateTable') THEN 'DML'
-  WHEN statement_plan IS NOT NULL THEN 'DDL' ELSE '' END)`
+  WHEN statement_plan IS NOT NULL THEN 'DDL' ELSE '' END) END`
 
 const queryFields = `id::text,state,tables,columns,rows,pages,truncated,message,operation,created_at,expires_at,table_uuids,catalog,write_table,statement_plan,ordinal,
   CASE WHEN statement_count>1 AND EXISTS(SELECT 1 FROM console_sql_queries child
        WHERE child.parent_id=console_sql_queries.id AND child.state='succeeded' AND child.expires_at<=now()) THEN 'expired'
        WHEN state <> 'succeeded' OR expires_at IS NULL OR (pages=0 AND columns IN ('[]'::jsonb,'null'::jsonb)) THEN 'none'
        WHEN expires_at <= now() THEN 'expired' ELSE 'available' END,
-  error_class,COALESCE(NULLIF(error_summary,''),NULLIF(message,''),''),driver_log<>'',
+  error_class,COALESCE(NULLIF(error_summary,''),NULLIF(message,''),''),
+  driver_log<>'' OR (statement_count>1 AND EXISTS(SELECT 1 FROM console_sql_queries child
+       WHERE child.parent_id=console_sql_queries.id AND child.tenant=console_sql_queries.tenant
+       AND child.user_id=console_sql_queries.user_id AND child.driver_log<>'')),
   started_at,finished_at,duration_ms,actor_name,user_id,
   COALESCE(NULLIF(statement_preview,''),left(statement,320)),
   ` + historyTypeField + `,
@@ -228,6 +235,10 @@ func (plan statementPlan) historyType() string {
 		return "SCRIPT"
 	case plan.StatementType == "CallStatement":
 		return "MAINTENANCE"
+	case slices.Contains([]string{"SetCommand", "ResetCommand", "SetCatalogAndNamespace"}, plan.StatementType):
+		return "SESSION"
+	case plan.Kind == "metadata":
+		return "METADATA"
 	case plan.Kind == "query":
 		return "SELECT"
 	case slices.Contains([]string{"InsertIntoStatement", "DeleteFromTable", "UpdateTable", "MergeIntoTable", "TruncateTable"}, plan.StatementType):
@@ -393,7 +404,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request, x user) {
 	}
 	kind, keyword := params.Get("type"), strings.TrimSpace(params.Get("q"))
 	if len(keyword) > 256 || strings.IndexByte(keyword, 0) >= 0 ||
-		!slices.Contains([]string{"", "SELECT", "DDL", "DML", "MAINTENANCE", "SCRIPT"}, kind) {
+		!slices.Contains([]string{"", "SELECT", "DDL", "DML", "MAINTENANCE", "SCRIPT", "SESSION", "METADATA"}, kind) {
 		reply(w, 400, nil, "invalid history search")
 		return
 	}
@@ -478,6 +489,7 @@ func (s *Server) statementText(w http.ResponseWriter, r *http.Request, x user) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request, x user) {
+	w.Header().Set("Cache-Control", "no-store")
 	id := r.PathValue("id")
 	if !uuidPattern.MatchString(id) {
 		reply(w, 404, nil, "query not found")
@@ -489,6 +501,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, x user) {
 	if err != nil {
 		reply(w, 404, nil, "query not found")
 		return
+	}
+	if q.State == "running" && q.Operation != "" && r.URL.Query().Get("logs") == "1" {
+		// Only the execution worker consumes the Kyuubi cursor. The viewer renews a short lease.
+		_, err = s.db.Exec(r.Context(), `UPDATE console_sql_queries
+			SET log_requested_until=now()+interval '12 seconds'
+			WHERE id=$1 AND tenant=$2 AND (user_id=$3 OR $4) AND state='running'
+			AND (log_requested_until IS NULL OR log_requested_until<now()+interval '6 seconds')`, id, x.Tenant, x.ID, x.Manager)
+		if err != nil {
+			reply(w, 503, nil, "operation logs unavailable")
+			return
+		}
+	}
+	if q.State == "running" && r.URL.Query().Get("logs") != "1" {
+		q.DriverLog = ""
 	}
 	if q.State == "succeeded" && (q.OwnerID != x.ID || !s.canRead(r.Context(), x, q, ids)) {
 		q.Columns, q.Pages = nil, 0
@@ -542,6 +568,7 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request, x user) {
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `UPDATE console_sql_queries SET cancel_requested=true,
 		state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,
+		message=CASE WHEN state='queued' THEN 'SQL run cancelled before execution' ELSE message END,
 		finished_at=CASE WHEN state='queued' THEN now() ELSE finished_at END
 		WHERE id=$1 AND tenant=$2 AND user_id=$3 AND parent_id IS NULL AND NOT cancel_requested AND state IN ('queued','running')`, id, x.Tenant, x.ID)
 	if err == nil && tag.RowsAffected() == 0 {
@@ -703,9 +730,11 @@ func (s *Server) finishInTx(ctx context.Context, tx pgx.Tx, job work, q query, f
 	var requestFingerprint string
 	var total int
 	err := tx.QueryRow(ctx, `UPDATE console_sql_queries SET state=CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
-		columns=$3,rows=CASE WHEN statement_count>1 THEN rows ELSE $4 END,pages=$5,truncated=$6,message=CASE WHEN cancel_requested THEN '' ELSE $7 END,
+		columns=$3,rows=CASE WHEN statement_count>1 THEN rows ELSE $4 END,pages=$5,truncated=$6,
+		message=CASE WHEN cancel_requested THEN 'SQL run cancelled' ELSE $7 END,
 		finished_at=now(),duration_ms=COALESCE((extract(epoch FROM now()-started_at)*1000)::bigint,0),
-		error_class=$9,error_summary=$10,driver_log=$11,
+		error_class=CASE WHEN cancel_requested THEN '' ELSE $9 END,
+		error_summary=CASE WHEN cancel_requested THEN 'SQL run cancelled' ELSE $10 END,driver_log=$11,
 		expires_at=CASE WHEN NOT cancel_requested AND $2='succeeded' AND $3::jsonb<>'null'::jsonb THEN now()+make_interval(secs=>$8) END,
 		cleanup_after=CASE WHEN cancel_requested OR $2<>'succeeded' THEN now()+interval '30 seconds'
 			WHEN $5>0 THEN now()+make_interval(secs=>$8) END WHERE id=$1 AND state='running' AND worker_deadline>now()

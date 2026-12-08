@@ -4,7 +4,9 @@ import com.sun.net.httpserver.HttpServer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.ArrayList;
@@ -15,6 +17,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
+import org.apache.spark.network.util.JavaUtils;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedFunction;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedIdentifier;
@@ -31,10 +37,12 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedSubqueryColumnAliases;
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry;
 import org.apache.spark.sql.catalyst.FunctionIdentifier;
 import org.apache.spark.sql.catalyst.expressions.Expression;
+import org.apache.spark.sql.catalyst.expressions.GroupingSets;
 import org.apache.spark.sql.catalyst.expressions.Literal;
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression;
-import org.apache.spark.sql.catalyst.expressions.Subtract;
 import org.apache.spark.sql.catalyst.parser.ParseException;
+import org.apache.spark.sql.catalyst.parser.SqlBaseLexer;
+import org.apache.spark.sql.catalyst.parser.UpperCaseCharStream;
 import org.apache.spark.sql.catalyst.parser.extensions.IcebergSparkSqlExtensionsParser;
 import org.apache.spark.sql.catalyst.plans.logical.*;
 import org.apache.spark.sql.execution.SparkSqlParser;
@@ -60,6 +68,7 @@ public final class SqlGuard {
     private final Set<String> auditReferences = new TreeSet<>();
     private String operation = "";
     private String rewritten = "";
+    private String relativeTimestampSQL = "";
 
     private SqlGuard(String catalog, String namespace, Set<String> tempViews) {
         if (!catalog.matches("[a-z_][a-z0-9_]{0,127}") || Set.of("global_temp", "spark_catalog", "system").contains(catalog)) {
@@ -119,6 +128,11 @@ public final class SqlGuard {
         }
         if (expression instanceof SubqueryExpression) {
             plan((LogicalPlan) ((SubqueryExpression) expression).plan(), ctes, tables);
+        }
+        // Catalyst stores the original GROUP BY list separately from the grouping alternatives.
+        if (expression instanceof GroupingSets) {
+            var grouping = ((GroupingSets) expression).userGivenGroupByExprs().iterator();
+            while (grouping.hasNext()) expression(grouping.next(), ctes, tables);
         }
         Iterator<Expression> children = expression.children().iterator();
         while (children.hasNext()) expression(children.next(), ctes, tables);
@@ -386,6 +400,19 @@ public final class SqlGuard {
             if (values.putIfAbsent(key, expression) != null) throw argumentValue(key);
         }
         var table = stringLiteral(values.get("table"));
+        var timestampSQL = new LinkedHashMap<String, String>();
+        if (!relativeTimestampSQL.isEmpty()) timestampSQL.put("older_than", relativeTimestampSQL);
+        for (String key : List.of("older_than", "timestamp")) {
+            if (values.get(key) instanceof Literal && ((Literal)values.get(key)).value() instanceof UTF8String) {
+                String input = stringLiteral(values.get(key));
+                if (!input.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?")) {
+                    throw argumentValue(key);
+                }
+                String sql = "TIMESTAMP " + values.get(key).sql();
+                values.put(key, new SparkSqlParser().parseExpression(sql));
+                timestampSQL.put(key, sql);
+            }
+        }
         String action = maintenanceAction(operation, values);
         var defaults = new ArrayList<String>();
         if (operation.equals("expire_snapshots") && !values.containsKey("stream_results")) {
@@ -397,9 +424,9 @@ public final class SqlGuard {
             if (!values.containsKey("dry_run")) defaults.add("dry_run");
             for (String key : defaults) auditReference("safetyDefault", key);
         }
-        if (!defaults.isEmpty()) {
+        if (!timestampSQL.isEmpty() || !defaults.isEmpty()) {
             var arguments = new ArrayList<String>();
-            values.forEach((key, value) -> arguments.add(key + " => " + value.sql()));
+            values.forEach((key, value) -> arguments.add(key + " => " + timestampSQL.getOrDefault(key, value.sql())));
             defaults.forEach(key -> arguments.add(key + " => true"));
             rewritten = "CALL " + catalog + ".system." + operation + "(" + String.join(", ", arguments) + ")";
         }
@@ -447,10 +474,10 @@ public final class SqlGuard {
             case "spark.sql.adaptive.advisoryPartitionSizeInBytes":
             case "spark.sql.files.maxPartitionBytes":
             case "spark.sql.files.openCostInBytes":
-                valid = readOrReset || integerBetween(value, 1, 1L << 30);
+                valid = readOrReset || bytesBetween(lower, 1, 1L << 30);
                 break;
             case "spark.sql.autoBroadcastJoinThreshold":
-                valid = readOrReset || lower.equals("-1") || integerBetween(value, 0, 256L << 20);
+                valid = readOrReset || lower.equals("-1") || bytesBetween(lower, 0, 256L << 20);
                 break;
             case "spark.sql.broadcastTimeout":
                 valid = readOrReset || integerBetween(value, 0, 1800);
@@ -497,6 +524,15 @@ public final class SqlGuard {
             long parsed = Long.parseLong(value);
             return parsed >= min && parsed <= max;
         } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean bytesBetween(String value, long min, long max) {
+        try {
+            long bytes = JavaUtils.byteStringAsBytes(value);
+            return bytes >= min && bytes <= max;
+        } catch (IllegalArgumentException invalid) {
             return false;
         }
     }
@@ -632,7 +668,7 @@ public final class SqlGuard {
                             key.equals("max_concurrent_deletes") ? 32 : Integer.MAX_VALUE);
                     break;
                 case "older_than": case "timestamp":
-                    valid = timestamp(value) || (name.equals("expire_snapshots") && isRelativeTimestamp(value));
+                    valid = timestamp(value);
                     break;
                 case "snapshot_ids":
                     valid = literalCollection(value, "array", SqlGuard::snapshotId, 64);
@@ -659,11 +695,8 @@ public final class SqlGuard {
             case "expire_snapshots": return "expireSnapshots";
             case "remove_orphan_files":
                 if (!literalBoolean(values.get("dry_run"), false)) return "previewOrphanFiles";
-                if (values.get("older_than") instanceof Literal) {
-                    var cutoff = (Long)((Literal)values.get("older_than")).value();
-                    if (cutoff > (System.currentTimeMillis() - 3 * 24 * 60 * 60 * 1000L) * 1000L) {
-                        throw new UnsupportedOperationException("Orphan deletion requires an older_than cutoff at least 3 days old");
-                    }
+                if (values.containsKey("older_than") && !safeOrphanCutoff(values.get("older_than"))) {
+                    throw new UnsupportedOperationException("Orphan deletion requires an older_than cutoff at least 3 days old");
                 }
                 return "deleteOrphanFiles";
             case "fast_forward":
@@ -745,13 +778,9 @@ public final class SqlGuard {
                 expression.dataType().equals(DataTypes.TimestampType);
     }
 
-    private static boolean isRelativeTimestamp(Expression expression) {
-        if (!(expression instanceof Subtract)) return false;
-        var relative = (Subtract)expression;
-        if (!(relative.left() instanceof UnresolvedFunction) || !(relative.right() instanceof Literal)) return false;
-        var function = (UnresolvedFunction)relative.left();
-        return function.nameParts().size() == 1 && function.nameParts().head().equalsIgnoreCase("current_timestamp")
-                && function.arguments().isEmpty() && relative.right().dataType().typeName().startsWith("interval");
+    private static boolean safeOrphanCutoff(Expression expression) {
+        long limit = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()) - TimeUnit.DAYS.toMicros(3);
+        return timestamp(expression) && (Long)((Literal)expression).value() <= limit;
     }
 
     private static boolean literalBoolean(Expression expression, boolean value) {
@@ -820,6 +849,50 @@ public final class SqlGuard {
         }
     }
 
+    // Iceberg 1.10.2 parses procedure arguments as constants. Resolve the supported relative cutoff
+    // before parsing CALL, then sign the same timestamp literal the Driver independently validates.
+    private String resolveRelativeCutoff(String sql) {
+        if (!sql.toLowerCase(Locale.ROOT).contains("current_timestamp")) return sql;
+        var lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sql)));
+        lexer.removeErrorListeners();
+        var tokens = lexer.getAllTokens().stream().filter(token -> token.getChannel() == Token.DEFAULT_CHANNEL)
+                .map(Token.class::cast).collect(java.util.stream.Collectors.toList());
+        if (tokens.size() < 17 || !tokenIs(tokens, 0, "CALL") || !tokenIs(tokens, 1, catalog)
+                || !tokenIs(tokens, 2, ".") || !tokenIs(tokens, 3, "system") || !tokenIs(tokens, 4, ".")
+                || !(tokenIs(tokens, 5, "remove_orphan_files") || tokenIs(tokens, 5, "expire_snapshots"))
+                || !tokenIs(tokens, 6, "(")) return sql;
+        int depth = 0;
+        for (int i = 7; i + 9 < tokens.size(); i++) {
+            if (tokenIs(tokens, i, "(")) depth++;
+            if (tokenIs(tokens, i, ")")) depth--;
+            if (depth != 0 || !(tokenIs(tokens, i-1, "(") || tokenIs(tokens, i-1, ","))
+                    || !tokenIs(tokens, i, "older_than") || !tokenIs(tokens, i+1, "=>")
+                    || !tokenIs(tokens, i+2, "current_timestamp") || !tokenIs(tokens, i+3, "(")
+                    || !tokenIs(tokens, i+4, ")") || !tokenIs(tokens, i+5, "-")
+                    || !tokenIs(tokens, i+6, "INTERVAL") || !(tokenIs(tokens, i+9, ",") || tokenIs(tokens, i+9, ")"))) continue;
+            String value = tokens.get(i+7).getText();
+            if (!value.matches("[0-9]{1,6}")) throw argumentValue("older_than");
+            var unit = tokens.get(i+8).getText().toUpperCase(Locale.ROOT);
+            if (!unit.endsWith("S")) unit += "S";
+            if (!Set.of("DAYS", "HOURS", "MINUTES", "SECONDS").contains(unit)) throw argumentValue("older_than");
+            var cutoff = Instant.now().truncatedTo(ChronoUnit.MILLIS).minus(Long.parseLong(value), ChronoUnit.valueOf(unit));
+            relativeTimestampSQL = "TIMESTAMP '" + cutoff + "'";
+            int start = sql.offsetByCodePoints(0, tokens.get(i+2).getStartIndex());
+            int end = sql.offsetByCodePoints(0, tokens.get(i+8).getStopIndex()+1);
+            return sql.substring(0, start) + relativeTimestampSQL + sql.substring(end);
+        }
+        return sql;
+    }
+
+    private static boolean tokenIs(List<Token> tokens, int index, String literal) {
+        Token token = tokens.get(index);
+        String text = token.getText();
+        if (token.getType() == SqlBaseLexer.BACKQUOTED_IDENTIFIER) {
+            text = text.substring(1, text.length()-1);
+        }
+        return text.equalsIgnoreCase(literal);
+    }
+
     private String inspectStatement(String sql) throws Exception {
         if (sql.matches("(?is)\\s*SHOW\\s+CURRENT\\s+NAMESPACE\\s*")) {
             return metadataAlias("ShowCurrentNamespace", "SELECT current_catalog() AS catalog, current_database() AS namespace");
@@ -831,7 +904,7 @@ public final class SqlGuard {
         List<String> permissions = new ArrayList<>();
         List<String> targets = new ArrayList<>();
         List<String> risks = new ArrayList<>();
-        var parsed = parse(sql);
+        var parsed = parse(resolveRelativeCutoff(sql));
         Set<String> ctes = new HashSet<>();
         while (parsed instanceof UnresolvedWith) {
             var with = (UnresolvedWith)parsed;

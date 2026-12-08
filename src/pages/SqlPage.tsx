@@ -1,5 +1,5 @@
 import {
-  Alert, App, Button, Card, Checkbox, Collapse, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
+  Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
   Tag, Tooltip, Typography,
 } from "antd";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
@@ -119,11 +119,41 @@ const jsonBody = (method: string, body: object): RequestInit => ({
 
 const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
 const duration = (milliseconds: number) => milliseconds < 1000 ? `${milliseconds} ms` : `${(milliseconds / 1000).toFixed(1)} s`;
-const types = ["SELECT", "DDL", "DML", "MAINTENANCE", "SCRIPT"];
-const typeColors: Record<string, string> = { SELECT: "blue", DDL: "purple", DML: "orange", MAINTENANCE: "cyan", SCRIPT: "geekblue" };
+const types = ["SELECT", "DDL", "DML", "SESSION", "METADATA", "MAINTENANCE", "SCRIPT"];
+const typeColors: Record<string, string> = {
+  SELECT: "blue", DDL: "purple", DML: "orange", SESSION: "gold", METADATA: "lime", MAINTENANCE: "cyan", SCRIPT: "geekblue",
+};
 type Worksheet = { id: string; name: string; sql: string; queryId?: string };
 const firstSheet: Worksheet = { id: "worksheet-1", name: "SQL 1", sql: "SELECT 1 AS result" };
 type SavedScript = { id: string; name: string; sql: string; updatedAt: string };
+
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+async function copySql(text: string) {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return; } catch { /* Use the browser's selection API. */ }
+  }
+  const previousFocus = document.activeElement;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+  document.body.appendChild(field);
+  try {
+    field.select();
+    if (!document.execCommand?.("copy")) throw new Error("Cannot copy to clipboard");
+  } finally {
+    field.remove();
+    if (previousFocus instanceof HTMLElement) previousFocus.focus();
+  }
+}
 const exampleTable = "polaris.namespace.table_name";
 const scriptTemplates = [
   { label: ["Compact data files", "合并小文件"], sql: icebergMaintenanceSQL(exampleTable, "rewrite_data_files") },
@@ -164,21 +194,35 @@ function HistoryStatement({ id, en, onLoad }: { id: string; en: boolean; onLoad?
     <Typography.Text type="secondary">{en ? "SQL text was not saved" : "未保存 SQL 文本"}</Typography.Text>;
 }
 
-function QueryDiagnostics({ item, en }: { item: Query; en: boolean }) {
+function QueryDiagnostics({ item, en, onLogView, visible }: { item: Query; en: boolean; onLogView: (id: string) => void; visible: boolean }) {
   const [errorsOnly, setErrorsOnly] = useState(false);
+  const [open, setOpen] = useState(item.state === "failed");
   const log = item.driverLog ?? "";
+  const running = item.state === "running" && !!item.operationId;
+  const warning = item.state === "cancelled" || item.state === "interrupted";
+  useEffect(() => {
+    if (item.state === "failed") setOpen(true);
+  }, [item.state]);
+  useEffect(() => {
+    if (!open || !running || !visible) return;
+    onLogView(item.id);
+    return () => onLogView("");
+  }, [item.id, onLogView, open, running, visible]);
   const excerpt = errorsOnly ? log.split("\n").filter((line) => /error|warn|exception|caused by/i.test(line)).join("\n") : log;
   return <>
-    {(item.errorSummary || item.message) && item.state === "failed" && <Alert type="error" showIcon
-      message={<Space wrap>{item.errorClass && <Tag color="red">{item.errorClass}</Tag>}{item.errorSummary ?? item.message}</Space>} />}
-    {log && <Collapse key={item.id} size="small" defaultActiveKey={item.state === "failed" ? ["operation"] : []} items={[{
+    {(item.errorSummary || item.message) && (item.state === "failed" || warning) && <Alert type={warning ? "warning" : "error"} showIcon
+      message={<Space wrap>{item.errorClass && <Tag color={warning ? "gold" : "red"}>{item.errorClass}</Tag>}{item.errorSummary || item.message}</Space>} />}
+    {(log || running) && <Collapse size="small" activeKey={open ? ["operation"] : []}
+      onChange={(keys) => setOpen(keys.includes("operation"))} items={[{
       key: "operation", label: en ? "Spark operation log" : "Spark 操作日志",
       children: <Space direction="vertical" className="sql-full-width">
         <Space wrap>
           <Checkbox checked={errorsOnly} onChange={(event) => setErrorsOnly(event.target.checked)}>ERROR / WARN</Checkbox>
           <Typography.Text copyable={{ text: excerpt }}>{en ? "Copy log" : "复制日志"}</Typography.Text>
         </Space>
-        <pre className="sql-operation-log">{excerpt || (en ? "No matching lines" : "没有匹配的日志")}</pre>
+        <pre className="sql-operation-log">{excerpt || (running && !log
+          ? en ? "Waiting for Spark operation logs…" : "正在等待 Spark 操作日志…"
+          : en ? "No matching lines" : "没有匹配的日志")}</pre>
       </Space>,
     }]} />}
   </>;
@@ -206,7 +250,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
       void message.warning(en ? "Close a worksheet before opening another." : "请先关闭一个工作表。");
       return;
     }
-    const id = crypto.randomUUID();
+    const id = newId();
     setSheets((current) => [...current, { id, name: name ?? `SQL ${current.length + 1}`, sql: text }]);
     setSheetId(id);
   };
@@ -216,6 +260,12 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   }, [draftKey, sheets]);
   const editor = useRef<SqlEditorHandle>(null);
   const [tab, setTab] = useState("result");
+  const logView = useRef("");
+  const watchOperationLog = useCallback((id: string) => { logView.current = id; }, []);
+  const insertGenerated = (text: string) => {
+    addSheet(text);
+    setTab("result");
+  };
   const [catalogWidth, setCatalogWidth] = useSqlCatalogWidth();
   const [changed, setChanged] = useState<{ name: string } | { branches: string[] }>();
   const queryID = worksheet.queryId ?? "";
@@ -312,7 +362,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
     let timer: number;
     async function poll() {
       try {
-        const next = await request<Query>("/queries/" + queryID, { signal: controller.signal });
+        const next = await request<Query>("/queries/" + queryID + (logView.current === queryID ? "?logs=1" : ""), { signal: controller.signal });
         if (controller.signal.aborted) return;
         setQuery(next);
         const branches = [next, ...(next.steps ?? [])].flatMap((item) => {
@@ -334,25 +384,41 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
     if (!active(query)) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [query]);
+  }, [query?.state]);
+  const runningStep = query?.steps?.find((item) => active(item));
   useEffect(() => {
     if (!query?.steps?.length || active(query) || stepID) return;
-    const step = query.steps.find((item) => item.state === "failed") ??
+    const step = query.steps.find((item) => ["failed", "cancelled", "interrupted"].includes(item.state)) ??
       [...query.steps].reverse().find((item) => item.resultState === "available" || item.resultState === "expired") ??
       query.steps.at(-1);
     if (step) selectStep(step.id);
   }, [query, stepID]);
+  const selectedStep = query?.steps?.find((item) => item.id === (stepID || runningStep?.id));
+  const selectedStepID = selectedStep?.id;
+  const selectedStepState = selectedStep?.state;
   useEffect(() => {
     setPage(1);
     setStepResult(undefined);
-    if (!stepID) return;
+    if (!selectedStepID) return;
     const controller = new AbortController();
-    void request<Query>("/queries/" + stepID, { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) setStepResult(data); })
-      .catch((error) => { if (!controller.signal.aborted) notify(error); });
-    return () => controller.abort();
-  }, [stepID, notify]);
-  const displayed = stepID ? stepResult : query;
+    let timer: number;
+    async function pollStep() {
+      if (logView.current === selectedStepID || (selectedStepState !== "running" && selectedStepState !== "queued")) {
+        try {
+          const data = await request<Query>("/queries/" + selectedStepID + (logView.current === selectedStepID ? "?logs=1" : ""),
+            { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          setStepResult(data);
+        } catch (error) {
+          if (!controller.signal.aborted) notify(error);
+        }
+      }
+      if (!controller.signal.aborted && selectedStepState === "running") timer = window.setTimeout(() => void pollStep(), 2000);
+    }
+    void pollStep();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [selectedStepID, selectedStepState, notify]);
+  const displayed = selectedStep ? stepResult?.id === selectedStep.id ? stepResult : selectedStep : query;
   const expired = (item: Query) => item.resultState === "expired" ||
     (item.resultState === "available" && !!item.expiresAt && Date.parse(item.expiresAt) <= now);
   const expiredLabel = en ? "Result expired" : "结果已过期";
@@ -371,7 +437,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
 
   async function submit(confirmed?: SqlSubmission) {
     if (loading || active(query) || (confirmation && !confirmed)) return;
-    const submission = confirmed ?? { sql: editor.current?.executionText() ?? sql, requestId: crypto.randomUUID() };
+    const submission = confirmed ?? { sql: editor.current?.executionText() ?? sql, requestId: newId() };
     if (!submission.sql.trim()) return;
     setLoading(true);
     try {
@@ -410,7 +476,6 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   };
   const stateTag = (item: Query) => <Tag color={item.state === "succeeded" ? "green" : item.state === "failed" ? "red" : active(item) ? "blue" : "default"}>{stateLabels[item.state]}</Tag>;
   const tableLabel = en ? "Table" : "表";
-  const runningStep = query?.steps?.find((item) => active(item));
   const selectPreset = (preset: Preset, scope: Grant["scope"]) => {
     const order = Object.keys(grantPresets) as Preset[];
     return order.slice(0, order.indexOf(preset) + 1).flatMap((level) => grantPresets[level]).filter((action) => availablePrivilege(scope, action));
@@ -429,9 +494,8 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
           {runningStep?.operationId ?? displayed?.operationId}
         </Typography.Text>}
       </Space>
-      {!!query.steps?.length && <Tabs size="small" activeKey={stepID} onChange={selectStep} items={query.steps.map((step) => ({
+      {!!query.steps?.length && <Tabs size="small" activeKey={selectedStepID ?? ""} onChange={selectStep} items={query.steps.map((step) => ({
         key: step.id,
-        disabled: active(step),
         label: <Tooltip title={step.statementPreview}><Space>
           {en ? `Statement ${step.ordinal}` : `语句 ${step.ordinal}`}
           {step.operationName && <Typography.Text type="secondary">{step.operationName}</Typography.Text>}
@@ -440,7 +504,8 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
           {stateTag(step)}
         </Space></Tooltip>,
       }))} />}
-      {displayed && <QueryDiagnostics key={displayed.id} item={displayed} en={en} />}
+      {selectedStep && active(selectedStep) && <HistoryStatement key={selectedStep.id} id={selectedStep.id} en={en} />}
+      {displayed && <QueryDiagnostics key={displayed.id} item={displayed} en={en} onLogView={watchOperationLog} visible={tab === "result"} />}
       <Space wrap>
         {displayed?.safetyDefaults?.map((field) => <Tooltip key={field}
           title={en ? "Safety setting added by the SQL gateway" : "SQL 网关自动补充的安全参数"}>
@@ -478,7 +543,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
         <Space>
           <Input maxLength={100} value={scriptName} onChange={(event) => setScriptName(event.target.value)} placeholder={en ? "Script name" : "脚本名称"} />
           <Button disabled={!scriptName.trim() || !sql.trim()} type="primary" onClick={() => void request(
-            `/scripts/${crypto.randomUUID()}`, jsonBody("PUT", { name: scriptName, sql }),
+            `/scripts/${newId()}`, jsonBody("PUT", { name: scriptName, sql }),
           ).then(() => { setScriptName(""); return refreshScripts(); }).catch(notify)}>{en ? "Save worksheet" : "保存工作表"}</Button>
         </Space>
         <Typography.Title level={5}>{en ? "Saved scripts" : "已保存脚本"}</Typography.Title>
@@ -511,7 +576,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
       ))}</ul>
     </Modal>
     <div className="sql-panels" style={{ "--sql-catalog-width": `${catalogWidth}px` } as CSSProperties}>
-      <SqlCatalog key={catalogName} en={en} catalogName={catalogName} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={setSql}
+      <SqlCatalog key={catalogName} en={en} catalogName={catalogName} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={insertGenerated}
         onCatalogItems={setCatalogItems} onColumns={setCatalogColumns} />
       <div className="sql-main">
         <Card size="small" title={en ? "Spark SQL" : "Spark SQL 查询"}
@@ -585,15 +650,19 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
                   <Button type="link" size="small" onClick={() => void request<{ sql: string }>(`/queries/${item.id}/statement`)
                     .then(({ sql: text }) => { if (text) addSheet(text); }).catch(notify)}>{en ? "Edit SQL" : "载入"}</Button>
                   <Button type="link" size="small" onClick={() => void request<{ sql: string }>(`/queries/${item.id}/statement`)
-                    .then(({ sql: text }) => { if (text) return navigator.clipboard.writeText(text); }).catch(notify)}>{en ? "Copy" : "复制"}</Button>
+                    .then(async ({ sql: text }) => {
+                      if (!text) return;
+                      await copySql(text);
+                      void message.success(en ? "SQL copied" : "已复制 SQL");
+                    }).catch(notify)}>{en ? "Copy" : "复制"}</Button>
                 </Space> },
               ]}
               />
             </> },
-            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} catalogName={catalogName} onGenerate={(statement) => { setSql(statement); setTab("result"); }} /> },
+            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} catalogName={catalogName} onGenerate={insertGenerated} /> },
             ...(manager ? [{ key: "grants", label: en ? "Table grants" : "表授权", children: <>
               <Space wrap className="sql-grant-form">
-                <Select showSearch optionFilterProp="label" placeholder={en ? "Select a user" : "选择用户"}
+                <Select showSearch optionFilterProp="label" aria-label={en ? "Grant user" : "授权用户"} placeholder={en ? "Select a user" : "选择用户"}
                   value={grantUser} onChange={setGrantUser} options={grants.users.map(({ id, name, tenant }) => ({ value: id, label: `${name} (${tenant})` }))} />
                 <Select value={grantScope} onChange={(value) => {
                   setGrantScope(value);
@@ -603,11 +672,11 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
                 }} options={[{ value: "table", label: tableLabel }, { value: "view", label: en ? "View" : "视图" },
                   { value: "namespace", label: en ? "Namespace" : "命名空间" },
                   ...(grants.catalogAdmin ? [{ value: "catalog", label: en ? "Catalog" : "目录" }] : [])]} />
-                <Select showSearch optionFilterProp="label" aria-label={en ? "Catalog resource" : "目录资源"}
-                  placeholder={en ? "Expand the catalog to find resources" : "展开目录以加载资源"}
-                  disabled={grantScope === "catalog"} value={grantTable || undefined} onChange={setGrantTable}
-                  options={[...new Set([...catalogItems.filter((item) => item.kind === grantScope).map((item) => item.name), ...(grantTable ? [grantTable] : [])])]
-                    .map((value) => ({ value, label: value }))} />
+                <AutoComplete aria-label={en ? "Catalog resource" : "目录资源"}
+                  placeholder={en ? "Enter or select a qualified resource name" : "输入或选择资源全名"}
+                  disabled={grantScope === "catalog"} value={grantTable} onChange={setGrantTable}
+                  filterOption={(input, option) => !!option?.value.toLowerCase().includes(input.toLowerCase())}
+                  options={catalogItems.filter((item) => item.kind === grantScope).map(({ name: value }) => ({ value }))} />
                 <Select value={grantPreset} onChange={(value) => { setGrantPreset(value); setGrantActions(selectPreset(value, grantScope)); }}
                   options={(Object.keys(grantPresets) as Preset[]).map((value) => ({ value, label: presetLabels[value][en ? 0 : 1] }))} />
                 <Button type="primary" disabled={!grantUser || !grantTable.trim() || !grantActions.length} onClick={() => {

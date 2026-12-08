@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+var errEngineOperationIdentity = errors.New("Kyuubi operation identity does not match the authenticated user")
+
 type handle struct {
 	ID string `json:"identifier"`
 }
@@ -185,6 +187,8 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	q.Operation = operation.ID
 	op := "/operations/" + operation.ID
 	finished := false
+	var log operationLog
+	var nextLogCheck time.Time
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -199,11 +203,29 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	if err != nil || tag.RowsAffected() != 1 {
 		return q, errors.New("could not record the operation")
 	}
-	if err := s.waitOperation(ctx, p, op); err != nil {
-		var failure engineFailure
-		if errors.As(err, &failure) || ctx.Err() != nil {
-			q.DriverLog = s.operationLog(p, op)
+	err = s.waitOperation(ctx, p, op, func() {
+		if time.Now().Before(nextLogCheck) {
+			return
 		}
+		nextLogCheck = time.Now().Add(3 * time.Second)
+		s.sampleOperationLog(ctx, p, op, q.ID, &log)
+	})
+	var failure engineFailure
+	if !errors.Is(err, errEngineOperationIdentity) && (log.count > 0 || err != nil) {
+		logCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		s.readOperationLog(logCtx, p, op, &log, 50)
+		cancel()
+		q.DriverLog = log.excerpt()
+		if errors.As(err, &failure) {
+			err = failureFromLog(failure, q.DriverLog)
+		} else if err != nil && ctx.Err() == nil {
+			failure = failureFromLog(engineEvent{}.failure(), q.DriverLog)
+			if failure.Class != "" {
+				err = failure
+			}
+		}
+	}
+	if err != nil {
 		return q, err
 	}
 	finished = true
@@ -356,7 +378,7 @@ func (s *Server) bindQuery(ctx context.Context, job work) (string, error) {
 	return strings.Join(bindings, ","), nil
 }
 
-func (s *Server) waitOperation(ctx context.Context, p Profile, path string) error {
+func (s *Server) waitOperation(ctx context.Context, p Profile, path string, onRunning func()) error {
 	ticker := time.NewTicker(350 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -365,12 +387,15 @@ func (s *Server) waitOperation(ctx context.Context, p Profile, path string) erro
 			return err
 		}
 		if status.User != p.KyuubiUser {
-			return errors.New("Kyuubi operation identity does not match the authenticated user")
+			return errEngineOperationIdentity
 		}
 		switch strings.TrimSuffix(status.State, "_STATE") {
 		case "FINISHED":
 			return nil
 		case "INITIALIZED", "PENDING", "RUNNING", "COMPILED", "UNKNOWN":
+			if onRunning != nil {
+				onRunning()
+			}
 		default:
 			return status.failure()
 		}
@@ -385,7 +410,7 @@ func (s *Server) waitOperation(ctx context.Context, p Profile, path string) erro
 
 func (s *Server) verifyDriver(ctx context.Context, p Profile, path, sessionID string) error {
 	values := []string{
-		"spark-console-driver-v6", sessionID,
+		"spark-console-driver-v7", sessionID,
 		"org.sparkconsole.ManagedSparkCatalog", "org.sparkconsole.ManagedRESTCatalog",
 		s.cfg.PolarisID, "PRINCIPAL_ROLE:" + s.cfg.PolarisRole, s.cfg.Polaris, s.cfg.Warehouse,
 		"false", s.cfg.catalogName(), s.cfg.Realm, "false", "false", "dynamic", "true",
@@ -393,7 +418,7 @@ func (s *Server) verifyDriver(ctx context.Context, p Profile, path, sessionID st
 	mac := hmac.New(sha256.New, []byte(s.cfg.SigningKey))
 	mac.Write([]byte(strings.Join(values, "\n")))
 	if err := s.verifySQLValue(ctx, p, path, "SELECT spark_console_guard_handshake()", base64.StdEncoding.EncodeToString(mac.Sum(nil)), 0); err != nil {
-		return errors.New("Spark Driver Guard v6 handshake failed; verify the Driver JAR, signing key and managed catalog settings")
+		return errors.New("Spark Driver Guard v7 handshake failed; verify the Driver JAR, signing key and managed catalog settings")
 	}
 	return nil
 }
@@ -426,7 +451,7 @@ func (s *Server) installTicket(ctx context.Context, p Profile, session, sessionI
 		defer cancel()
 		_, _ = s.clients.engine(cleanup, p, http.MethodPut, op, map[string]string{"action": "close"}, nil)
 	}()
-	if err := s.waitOperation(ctx, p, op); err != nil {
+	if err := s.waitOperation(ctx, p, op, nil); err != nil {
 		return errors.New("Spark Driver rejected session authorization")
 	}
 	return nil

@@ -2,8 +2,8 @@ apiVersion: v2
 name: spark-control-center
 description: Spark on Kubernetes application operations console UI with an optional backend deployment
 type: application
-version: 1.6.3-dev1
-appVersion: "1.6.3-dev1"
+version: 1.6.3-dev2
+appVersion: "1.6.3-dev2"
 kubeVersion: ">=1.25.0-0"
 keywords:
   - spark
