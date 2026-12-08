@@ -18,6 +18,31 @@ var maintenanceActions = []string{"rewriteDataFiles", "rewriteManifests", "expir
 var previousActions = append(slices.Clone(catalogActions), maintenanceActions[:4]...)
 var sqlActions = append(slices.Clone(previousActions), "deleteOrphanFiles", "snapshotRead", "referenceManage", "snapshotManage", "branchWrite")
 
+var privilegePresets = map[string][]string{
+	"reader":     {"read", "metadataRead", "snapshotRead"},
+	"editor":     {"write", "overwrite", "update", "deleteRows", "merge", "create", "branchWrite"},
+	"maintainer": {"metadataWrite", "rewriteDataFiles", "rewriteManifests", "expireSnapshots", "previewOrphanFiles", "referenceManage", "snapshotManage"},
+	"owner":      {"delete", "purge", "deleteOrphanFiles"},
+}
+
+func presetActions(preset, scope, resource string) []string {
+	if _, ok := privilegePresets[preset]; !ok {
+		return nil
+	}
+	var actions []string
+	for _, level := range []string{"reader", "editor", "maintainer", "owner"} {
+		for _, action := range privilegePresets[level] {
+			if validAccess(scope, action, resource) {
+				actions = append(actions, action)
+			}
+		}
+		if level == preset {
+			return actions
+		}
+	}
+	return actions
+}
+
 func validBranchAction(action string) bool {
 	return slices.Contains([]string{"read", "write", "overwrite", "update", "deleteRows", "merge"}, action)
 }
@@ -55,7 +80,11 @@ UPDATE console_sql_permissions p
 `
 
 func (c Config) catalogID() string {
-	hash := sha256.Sum256([]byte(c.Polaris + "\n" + c.Realm + "\n" + c.Warehouse))
+	catalog := c.Polaris + "\n" + c.Realm + "\n" + c.Warehouse
+	if c.catalogName() != "polaris" {
+		catalog += "\n" + c.catalogName()
+	}
+	hash := sha256.Sum256([]byte(catalog))
 	return hex.EncodeToString(hash[:])
 }
 
@@ -73,11 +102,11 @@ func (s *Server) bootstrap(ctx context.Context) error {
 			ON CONFLICT DO NOTHING RETURNING tenant,user_id,catalog
 		), permission AS (
 			INSERT INTO console_sql_permissions(tenant,user_id,catalog,scope,resource,actions)
-			SELECT tenant,user_id,catalog,'catalog','polaris',$4 FROM claim
+			SELECT tenant,user_id,catalog,'catalog',$5,$4 FROM claim
 			ON CONFLICT DO NOTHING
 		)
 		UPDATE tenants SET permissions=COALESCE(permissions,'{}'::jsonb)||'{"sqlQuery":true,"sqlManage":true}'::jsonb
-		WHERE id IN (SELECT tenant FROM claim)`, bootstrap.Tenant, bootstrap.Username, s.cfg.catalogID(), sqlActions)
+		WHERE id IN (SELECT tenant FROM claim)`, bootstrap.Tenant, bootstrap.Username, s.cfg.catalogID(), sqlActions, s.cfg.catalogName())
 		if err != nil {
 			return err
 		}
@@ -118,7 +147,7 @@ func (s *Server) bootstrap(ctx context.Context) error {
 
 func validNamespace(name string) bool {
 	parts := strings.Split(name, ".")
-	if len(parts) < 2 || len(parts) > 7 || parts[0] != "polaris" {
+	if len(parts) < 2 || len(parts) > 7 || !validCatalogAlias(parts[0]) {
 		return false
 	}
 	for _, part := range parts[1:] {
@@ -139,7 +168,7 @@ func validAccess(scope, action, resource string) bool {
 	}
 	switch scope {
 	case "catalog":
-		return resource == "polaris"
+		return validCatalogAlias(resource)
 	case "namespace":
 		return validNamespace(resource)
 	case "table":
@@ -202,7 +231,7 @@ func (s *Server) authorize(ctx context.Context, x user, targets []objectAccess) 
 	}
 	ids := make([]string, 0, len(targets))
 	for _, target := range targets {
-		if !validAccess(target.Scope, target.Action, target.Resource) {
+		if !validAccess(target.Scope, target.Action, target.Resource) || !s.cfg.ownsResource(target.Resource) {
 			return nil, errors.New("invalid catalog access")
 		}
 		g, ok := permits(grants, target.Scope, target.Resource, target.Action)
@@ -223,7 +252,14 @@ func (s *Server) changeGrant(w http.ResponseWriter, r *http.Request, x user, add
 	if !decode(w, r, &g) {
 		return
 	}
-	if g.User == "" || !validAccess(g.Scope, "metadataRead", g.Table) ||
+	if add && g.Preset != "" {
+		if len(g.Actions) != 0 {
+			reply(w, 400, nil, "supply a privilege preset or individual privileges")
+			return
+		}
+		g.Actions = presetActions(g.Preset, g.Scope, g.Table)
+	}
+	if g.User == "" || !s.cfg.ownsResource(g.Table) || !validAccess(g.Scope, "metadataRead", g.Table) ||
 		(add && (len(g.Actions) == 0 || len(g.Actions) > len(sqlActions))) {
 		reply(w, 400, nil, "invalid SQL grant")
 		return
@@ -280,12 +316,17 @@ func (s *Server) changeGrant(w http.ResponseWriter, r *http.Request, x user, add
 				reply(w, 403, nil, "delegation applies to a previous table identity")
 				return
 			}
+			g.PinUUID = g.PinUUID || authority.UUID != ""
 			for _, action := range g.Actions {
 				owner, _ := permits(current, g.Scope, g.Table, action)
 				if owner.UUID != "" && owner.UUID != g.UUID {
 					reply(w, 403, nil, "delegation applies to a previous table identity")
 					return
 				}
+				g.PinUUID = g.PinUUID || owner.UUID != ""
+			}
+			if !g.PinUUID {
+				g.UUID = ""
 			}
 		} else if g.Scope == "namespace" && session.get(ctx, session.namespacePath(g.Table), &struct{}{}) != nil {
 			reply(w, 404, nil, "namespace unavailable")

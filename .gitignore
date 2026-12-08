@@ -25,3 +25,4 @@ design.md
 *.tar
 charts/*.tgz
 release/
+spec/

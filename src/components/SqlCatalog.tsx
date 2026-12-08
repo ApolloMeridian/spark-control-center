@@ -1,8 +1,8 @@
-import { App, Button, Card, Dropdown, Empty, Space, Spin, Typography } from "antd";
+import { App, Button, Card, Drawer, Dropdown, Empty, Input, Space, Spin, Tabs, Typography } from "antd";
 import {
   DatabaseOutlined, FolderOutlined, RightOutlined, TableOutlined, EyeOutlined,
 } from "@ant-design/icons";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import { apiUrl } from "../runtimeConfig";
 import { formatTimestamp } from "../utils";
@@ -15,13 +15,14 @@ export class SqlRequestError extends Error {
 
 export async function sqlRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(apiUrl("/v1/sql" + path), { ...options, credentials: "same-origin" });
+  if (response.status === 401) window.dispatchEvent(new Event("spark-console:unauthorized"));
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new SqlRequestError(response.status, data ?? {}, data?.message ?? response.statusText);
   return data as T;
 }
 
 type Kind = "catalog" | "namespace" | "table" | "view";
-type CatalogNode = { name: string; kind: Kind };
+export type CatalogNode = { name: string; kind: Kind };
 type Schema = { "schema-id": number; fields: { name: string; type: unknown; required: boolean }[] };
 type Metadata = {
   "current-schema-id"?: number;
@@ -31,6 +32,12 @@ type Metadata = {
   schemas: Schema[];
   "format-version"?: number;
   "current-snapshot"?: Snapshot | null;
+  properties?: Record<string, string>;
+};
+type TableEvolution = {
+  schemas: Schema[];
+  "partition-specs": { "spec-id": number; fields: { name: string; transform: string }[] }[];
+  "sort-orders": { "order-id": number; fields: { "source-id": number; transform: string; direction: string }[] }[];
 };
 type Snapshot = {
   "snapshot-id": string;
@@ -41,7 +48,7 @@ type Snapshot = {
 };
 type SnapshotPage = { snapshots: Snapshot[]; hasNext: boolean };
 
-function TableSnapshots({ name, en }: { name: string; en: boolean }) {
+function TableSnapshots({ name, en, onInsert }: { name: string; en: boolean; onInsert: (text: string) => void }) {
   const [page, setPage] = useState(1);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<SnapshotPage>();
@@ -64,6 +71,10 @@ function TableSnapshots({ name, en }: { name: string; en: boolean }) {
       <Typography.Text code copyable>{item["snapshot-id"]}</Typography.Text>
       <Typography.Text type="secondary">{formatTimestamp(new Date(item["timestamp-ms"]))} {item.operation}</Typography.Text>
       {item.refs?.length ? <Typography.Text ellipsis={{ tooltip: item.refs.join(", ") }}>{item.refs.join(", ")}</Typography.Text> : null}
+      <Space wrap>
+        <Button size="small" onClick={() => onInsert(`SELECT * FROM ${quoteRelation(name)} VERSION AS OF ${item["snapshot-id"]} LIMIT 100;`)}>VERSION AS OF</Button>
+        <Button size="small" onClick={() => onInsert(`CALL ${name.split(".")[0]}.system.rollback_to_snapshot(${sqlLiteral(name.split(".").slice(1).join("."))}, ${item["snapshot-id"]});`)}>{en ? "Generate rollback SQL" : "生成回滚 SQL"}</Button>
+      </Space>
     </div>)}
     <Space>
       <Button size="small" disabled={page === 1} onClick={() => setPage(page - 1)}>{en ? "Previous" : "上一页"}</Button>
@@ -72,30 +83,72 @@ function TableSnapshots({ name, en }: { name: string; en: boolean }) {
   </Space>;
 }
 
-function TableMetadata({ data, name, en }: { data: Metadata; name: string; en: boolean }) {
-  const [showSnapshots, setShowSnapshots] = useState(false);
+function TableMetadata({ data, name, en, onInsert }: { data: Metadata; name: string; en: boolean; onInsert: (text: string) => void }) {
+  const [evolution, setEvolution] = useState<TableEvolution>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void sqlRequest<TableEvolution>(`/table/evolution?${new URLSearchParams({ name })}`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setEvolution(data); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [name, attempt]);
   const current = data["current-snapshot"];
-  return <Space direction="vertical" className="sql-full-width" size="small">
-    {data["format-version"] ? <Typography.Text type="secondary">{en ? "Iceberg format" : "Iceberg 格式"} v{data["format-version"]}</Typography.Text> : null}
+  const details = <Space direction="vertical" className="sql-full-width" size="small">
+    {data["format-version"] ? <Typography.Text strong>{en ? "Iceberg format" : "Iceberg 格式"} v{data["format-version"]}</Typography.Text> : null}
     {current && <div className="sql-snapshot">
       <Typography.Text type="secondary">{en ? "Current snapshot" : "当前快照"}</Typography.Text>
       <Typography.Text code copyable>{current["snapshot-id"]}</Typography.Text>
-      {current.summary["total-records"] != null && <Typography.Text type="secondary">{en ? "Rows" : "总行数"} {current.summary["total-records"]}</Typography.Text>}
+      {Object.entries({
+        "total-records": en ? "Rows" : "总行数", "total-data-files": en ? "Data files" : "数据文件",
+        "total-delete-files": en ? "Delete files" : "删除文件", "total-files-size": en ? "Data bytes" : "数据字节数",
+      }).map(([key, label]) => <Typography.Text key={key}>{label} · {current.summary[key] ?? "—"}</Typography.Text>)}
     </div>}
-    <Button size="small" onClick={() => setShowSnapshots(!showSnapshots)} aria-expanded={showSnapshots}>
-      {showSnapshots ? (en ? "Hide snapshots" : "隐藏快照") : (en ? "Show snapshots" : "查看快照")}
-    </Button>
-    {showSnapshots && <TableSnapshots name={name} en={en} />}
+    {Object.entries(data.properties ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) =>
+      <div className="sql-property" key={key}><code>{key}</code><span>{value}</span></div>)}
   </Space>;
+  const plans = evolution ? <Space direction="vertical" className="sql-full-width">
+    <Typography.Text strong>{en ? "Schema versions" : "Schema 版本"}</Typography.Text>
+    {(evolution.schemas ?? []).map((schema) => <details key={schema["schema-id"]}>
+      <summary>{`#${schema["schema-id"]} · ${schema.fields.length} ${en ? "columns" : "列"}`}</summary>
+      {schema.fields.map((field) => <div key={field.name} className="sql-property"><code>{field.name}</code><span>{typeof field.type === "string" ? field.type : JSON.stringify(field.type)}</span></div>)}
+    </details>)}
+    <Typography.Text strong>{en ? "Partition specs" : "分区规范"}</Typography.Text>
+    {(evolution["partition-specs"] ?? []).map((spec) => <div key={spec["spec-id"]} className="sql-property">
+      <code>#{spec["spec-id"]}</code><span>{spec.fields.map((field) => `${field.name} · ${field.transform}`).join(", ") || "—"}</span></div>)}
+    <Typography.Text strong>{en ? "Sort orders" : "排序规则"}</Typography.Text>
+    {(evolution["sort-orders"] ?? []).map((order) => <div key={order["order-id"]} className="sql-property">
+      <code>#{order["order-id"]}</code><span>{order.fields.map((field) => `#${field["source-id"]} ${field.transform} ${field.direction}`).join(", ") || "—"}</span></div>)}
+  </Space> : failed ? <Button onClick={() => { setFailed(false); setAttempt((old) => old + 1); }}>{en ? "Retry loading metadata" : "重试加载元数据"}</Button> : <Spin size="small" />;
+  return <Tabs size="small" items={[
+    { key: "overview", label: en ? "Overview" : "概览", children: details },
+    { key: "evolution", label: en ? "Schema and evolution" : "结构与演进", children: plans },
+    { key: "snapshots", label: en ? "Snapshots and references" : "快照与引用", children: <>
+      <Button size="small" onClick={() => onInsert(icebergMaintenanceSQL(name, "expire_snapshots"))}>{en ? "Generate expiration SQL" : "生成快照清理 SQL"}</Button>
+      <TableSnapshots name={name} en={en} onInsert={onInsert} />
+    </> },
+  ]} />;
 }
 type Generate = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DDL";
 const generated: Generate[] = ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DDL"];
 const icons = { catalog: DatabaseOutlined, namespace: FolderOutlined, table: TableOutlined, view: EyeOutlined };
-const catalog: CatalogNode = { name: "polaris", kind: "catalog" };
 const key = (node: CatalogNode) => node.kind + ":" + node.name;
 const branch = (node: CatalogNode) => node.kind === "catalog" || node.kind === "namespace";
 const quote = (identifier: string) => "`" + identifier.replaceAll("`", "``") + "`";
 export const quoteRelation = (name: string) => name.split(".").map(quote).join(".");
+const sqlLiteral = (text: string) => "'" + text.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
+const maintenance = ["rewrite_data_files", "rewrite_manifests", "expire_snapshots", "remove_orphan_files", "snapshots", "files", "partitions"] as const;
+type Maintenance = (typeof maintenance)[number];
+export function icebergMaintenanceSQL(name: string, action: Maintenance) {
+  if (action === "snapshots" || action === "files" || action === "partitions") {
+    return `SELECT * FROM ${quoteRelation(name + "." + action)} LIMIT 100;`;
+  }
+  const [catalogName, ...table] = name.split(".");
+  const options = action === "remove_orphan_files" ? ", dry_run => true" :
+    action === "expire_snapshots" ? ", older_than => current_timestamp() - INTERVAL 7 DAYS, retain_last => 2" : "";
+  return `CALL ${quote(catalogName)}.system.${action}(table => ${sqlLiteral(table.join("."))}${options});`;
+}
 export const SQL_RELATION_DRAG_TYPE = "application/x-spark-console-relation";
 
 function schemaFields(data: Metadata) {
@@ -132,14 +185,18 @@ export function useSqlCatalogWidth() {
   return [width, setWidth] as const;
 }
 
-export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
+export default function SqlCatalog({ en, catalogName, width, resize, changed, onInsert, onCatalogItems, onColumns }: {
   en: boolean;
+  catalogName: string;
   width: number;
   resize: (width: number) => void;
   changed?: { name: string } | { branches: string[] };
   onInsert: (text: string) => void;
+  onCatalogItems?: (nodes: CatalogNode[]) => void;
+  onColumns?: (columns: string[]) => void;
 }) {
   const { message } = App.useApp();
+  const catalog = useMemo<CatalogNode>(() => ({ name: catalogName, kind: "catalog" }), [catalogName]);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([key(catalog)]));
   const [children, setChildren] = useState<Record<string, CatalogNode[]>>({});
   const [loading, setLoading] = useState<Set<string>>(() => new Set());
@@ -147,6 +204,8 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
   const [metadata, setMetadata] = useState<Metadata>();
   const [metadataVersion, refreshMetadata] = useState(0);
   const [contextMenu, setContextMenu] = useState<string>();
+  const [search, setSearch] = useState("");
+  const [inspect, setInspect] = useState(false);
   const pending = useRef(new Map<string, AbortController>());
   const drag = useRef<{ x: number; width: number }>();
   const labels = { catalog: en ? "Catalog" : "目录", namespace: en ? "Namespace" : "命名空间",
@@ -187,12 +246,12 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
     const active = pending.current;
     void load(catalog);
     return () => { active.forEach((controller) => controller.abort()); active.clear(); };
-  }, [load]);
+  }, [catalog, load]);
   useEffect(() => {
     if (!changed) return;
     const branches = "branches" in changed ? changed.branches : [changed.name.slice(0, changed.name.lastIndexOf("."))];
     for (const parent of branches) {
-      const node: CatalogNode = parent === "polaris" ? catalog : { name: parent, kind: "namespace" };
+      const node: CatalogNode = parent === catalogName ? catalog : { name: parent, kind: "namespace" };
       if (expanded.has(key(node))) void load(node);
     }
     if (selected?.name && branches.includes(selected.name.slice(0, selected.name.lastIndexOf(".")))) {
@@ -210,6 +269,12 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
       .catch((cause) => { if (!controller.signal.aborted) error(cause); });
     return () => controller.abort();
   }, [selected, metadataVersion, error]);
+  useEffect(() => {
+    onCatalogItems?.([catalog, ...Object.values(children).flat()]);
+  }, [catalog, children, onCatalogItems]);
+  useEffect(() => {
+    onColumns?.(metadata ? schemaFields(metadata).map((field) => quote(field.name)) : []);
+  }, [metadata, onColumns]);
 
   function open(node: CatalogNode) {
     setSelected(node);
@@ -232,28 +297,9 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
   async function generate(node: CatalogNode, kind: Generate) {
     try {
       if (kind === "DDL") {
-        const sql = template(kind, node.name, []);
-        const submitted = await sqlRequest<{ id: string }>("/queries", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sql, requestId: crypto.randomUUID() }),
-        });
-        for (let attempt = 0; attempt < 360; attempt++) {
-          const result = await sqlRequest<{ state: string; pages: number; message?: string }>(`/queries/${submitted.id}`);
-          if (result.state === "succeeded" && result.pages > 0) {
-            const data = await sqlRequest<{ rows: unknown[][] }>(`/queries/${submitted.id}/pages/1`);
-            const ddl = data.rows[0]?.[0];
-            if (typeof ddl === "string" && ddl.trim()) {
-              onInsert(ddl);
-              return;
-            }
-          }
-          if (result.state !== "queued" && result.state !== "running") {
-            throw new Error(result.message || (en ? "Table definition unavailable" : "无法读取表定义"));
-          }
-          await new Promise((resolve) => window.setTimeout(resolve, 1000));
-        }
-        throw new Error(en ? "Table definition request timed out" : "读取表定义超时");
+        const { sql } = await sqlRequest<{ sql: string }>(`/table/ddl?${new URLSearchParams({ name: node.name })}`);
+        onInsert(sql);
+        return;
       }
       const fields = schemaFields(await loadMetadata(node));
       if (!fields.length) throw new Error(en ? "Table fields unavailable" : "无法读取表字段");
@@ -265,7 +311,10 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
     const id = key(node);
     const Icon = icons[node.kind];
     const isBranch = branch(node);
-    const isOpen = expanded.has(id);
+    const match = search.trim().toLowerCase();
+    if (match && node.kind !== "catalog" && !node.name.toLowerCase().includes(match) && !Object.values(children).flat().some((candidate) =>
+      candidate.name.startsWith(node.name + ".") && candidate.name.toLowerCase().includes(match))) return null;
+    const isOpen = expanded.has(id) || !!match;
     const shortName = node.name.split(".").at(-1);
     return <div key={id} role="treeitem" aria-expanded={isBranch ? isOpen : undefined} aria-selected={key(selected ?? catalog) === id}>
       <Dropdown trigger={["contextMenu"]} open={contextMenu === id}
@@ -278,6 +327,8 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
         } },
         ...(node.kind === "table" ? [{ key: "generate", label: en ? "Generate SQL" : "生成 SQL",
           children: generated.map((kind) => ({ key: kind, label: kind, onClick: () => void generate(node, kind) })),
+        }, { key: "iceberg", label: en ? "Iceberg maintenance SQL" : "Iceberg 运维 SQL",
+          children: maintenance.map((action) => ({ key: action, label: action, onClick: () => onInsert(icebergMaintenanceSQL(node.name, action)) })),
         }] : []),
       ] }}>
         <div className={`sql-catalog-row${selected && key(selected) === id ? " selected" : ""}`} style={{ "--depth": depth } as CSSProperties}>
@@ -306,18 +357,24 @@ export default function SqlCatalog({ en, width, resize, changed, onInsert }: {
   const fields = metadata ? schemaFields(metadata) : [];
   return <Card className="sql-catalog" size="small" title={en ? "Metadata" : "元数据"}
     extra={<Button size="small" onClick={() => void load(catalog)}>{en ? "Refresh" : "刷新"}</Button>}>
-    <div role="tree" aria-label={en ? "Polaris catalog" : "Polaris 目录"}>{renderNode(catalog, 0)}</div>
+    <Input allowClear className="sql-catalog-search" placeholder={en ? "Search loaded objects" : "搜索已加载对象"}
+      aria-label={en ? "Search catalog" : "搜索目录"} value={search} onChange={(event) => setSearch(event.target.value)} />
+    <div role="tree" aria-label={en ? `${catalogName} catalog` : `${catalogName} 目录`}>{renderNode(catalog, 0)}</div>
     {children[key(catalog)]?.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
       description={en ? "No visible namespaces" : "暂无可见命名空间"} />}
     {metadata && selected && <div className="sql-schema">
       <Typography.Text ellipsis={{ tooltip: selected.name }} strong>{selected.name}</Typography.Text>
       {metadata.comment && <Typography.Paragraph type="secondary">{metadata.comment}</Typography.Paragraph>}
-      {selected.kind === "table" && <TableMetadata key={`${selected.name}:${metadataVersion}`} data={metadata} name={selected.name} en={en} />}
+      {selected.kind === "table" && <Button size="small" onClick={() => setInspect(true)}>{en ? "Inspect table" : "查看表详情"}</Button>}
       {fields.map((field) => <Space className="sql-schema-field" key={field.name}>
         <Typography.Text ellipsis={{ tooltip: field.name }}>{field.name}</Typography.Text>
         <Typography.Text ellipsis={{ tooltip: true }} type="secondary">{typeof field.type === "string" ? field.type : JSON.stringify(field.type)}</Typography.Text>
       </Space>)}
     </div>}
+    <Drawer title={selected?.name} open={inspect && selected?.kind === "table"} onClose={() => setInspect(false)} width={580}>
+      {inspect && selected && metadata && <TableMetadata key={`${selected.name}:${metadataVersion}`} data={metadata} name={selected.name} en={en}
+        onInsert={(text) => { onInsert(text); setInspect(false); }} />}
+    </Drawer>
     <div className="sql-catalog-resize" role="separator" tabIndex={0} aria-orientation="vertical"
       aria-label={en ? "Resize metadata sidebar" : "调整元数据侧栏宽度"} aria-valuemin={210} aria-valuemax={560} aria-valuenow={width}
       onPointerDown={(event) => {

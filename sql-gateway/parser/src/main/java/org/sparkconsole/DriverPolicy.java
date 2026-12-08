@@ -7,6 +7,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -33,10 +34,18 @@ final class DriverPolicy {
     static void install(SparkSession session, String ticket) {
         // Keep the token outside Spark SQLConf, which can be captured in views.
         var conf = session.conf();
-        String catalog = conf.get("spark.sql.catalog.polaris.uri", "").replaceAll("/+$", "") + "\n" +
-                conf.get("spark.sql.catalog.polaris.header.Polaris-Realm", "") + "\n" +
-                conf.get("spark.sql.catalog.polaris.warehouse", "");
+        String name = catalogName(session);
+        var root = "spark.sql.catalog." + name;
+        String catalog = conf.get(root + ".uri", "").replaceAll("/+$", "") + "\n" +
+                conf.get(root + ".header.Polaris-Realm", "") + "\n" +
+                conf.get(root + ".warehouse", "") + (name.equals("polaris") ? "" : "\n" + name);
         POLICIES.put(session, verify(ticket, conf.get(SESSION, ""), hash(catalog)));
+    }
+
+    static String catalogName(SparkSession session) {
+        var name = session.conf().get("spark.sql.defaultCatalog", "");
+        if (!name.matches("[a-z_][a-z0-9_]{0,127}") || Set.of("spark_catalog", "global_temp", "system").contains(name)) throw denied();
+        return name;
     }
 
     static DriverPolicy forSession(SparkSession session) {
@@ -132,6 +141,11 @@ final class DriverPolicy {
 
     String procedure() {
         return procedure;
+    }
+
+    boolean allowsWapWrite() {
+        return bindings.entrySet().stream().anyMatch(entry ->
+                entry.getKey().startsWith("@wap:") && entry.getValue().equals(binding(entry.getKey().substring("@wap:".length()))));
     }
 
     static IllegalArgumentException denied() {

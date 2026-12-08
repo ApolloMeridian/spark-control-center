@@ -42,7 +42,7 @@ func (s catalogSession) namespaces(ctx context.Context, parent string) ([]string
 			return nil, err
 		}
 		for _, parts := range result.Namespaces {
-			name := "polaris." + strings.Join(parts, ".")
+			name := s.client.cfg.catalogName() + "." + strings.Join(parts, ".")
 			if validNamespace(name) {
 				out = append(out, name)
 			}
@@ -74,7 +74,7 @@ func (s catalogSession) objects(ctx context.Context, namespace, kind string) ([]
 		}
 		for _, item := range result.Identifiers {
 			name := namespace + "." + item.Name
-			if validTable(name) && strings.Join(item.Namespace, ".") == strings.TrimPrefix(namespace, "polaris.") {
+			if validTable(name) && strings.Join(item.Namespace, ".") == withoutCatalog(namespace) {
 				out = append(out, name)
 			}
 		}
@@ -91,7 +91,7 @@ func (s catalogSession) objects(ctx context.Context, namespace, kind string) ([]
 
 func (s *Server) namespaces(w http.ResponseWriter, r *http.Request, x user) {
 	parent := r.URL.Query().Get("parent")
-	if parent != "" && !validNamespace(parent) {
+	if parent != "" && (!validNamespace(parent) || !s.cfg.ownsResource(parent)) {
 		reply(w, 400, nil, "invalid namespace")
 		return
 	}
@@ -101,7 +101,7 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request, x user) {
 		return
 	}
 	result := []string{}
-	if _, full := permits(policy, "catalog", "polaris", "metadataRead"); full {
+	if _, full := permits(policy, "catalog", s.cfg.catalogName(), "metadataRead"); full {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
 		catalog, err := s.clients.catalog(ctx)
@@ -113,7 +113,7 @@ func (s *Server) namespaces(w http.ResponseWriter, r *http.Request, x user) {
 			return
 		}
 	} else {
-		prefix := "polaris."
+		prefix := s.cfg.catalogName() + "."
 		if parent != "" {
 			prefix = parent + "."
 		}
@@ -145,7 +145,7 @@ func (s *Server) views(w http.ResponseWriter, r *http.Request, x user) {
 
 func (s *Server) listObjects(w http.ResponseWriter, r *http.Request, x user, kind string) {
 	ns := r.URL.Query().Get("namespace")
-	if !validNamespace(ns) {
+	if !validNamespace(ns) || !s.cfg.ownsResource(ns) {
 		reply(w, 400, nil, "select a qualified namespace")
 		return
 	}
@@ -206,6 +206,9 @@ func (s catalogSession) view(ctx context.Context, name string) (viewInfo, error)
 	var out struct {
 		Metadata viewInfo `json:"metadata"`
 	}
+	if !validTable(name) || !s.client.cfg.ownsResource(name) {
+		return out.Metadata, errors.New("invalid view identifier")
+	}
 	err := s.get(ctx, s.objectPath(name, "view"), &out)
 	if err == nil && !uuidPattern.MatchString(out.Metadata.UUID) {
 		err = errors.New("view identity missing")
@@ -213,12 +216,12 @@ func (s catalogSession) view(ctx context.Context, name string) (viewInfo, error)
 	return out.Metadata, err
 }
 
-func (v viewInfo) sparkDefinition() (string, string) {
+func (v viewInfo) sparkDefinition(catalog string) (string, string) {
 	for _, version := range v.Versions {
-		if version.ID != v.CurrentVersion || (version.DefaultCatalog != "" && version.DefaultCatalog != "polaris") {
+		if version.ID != v.CurrentVersion || (version.DefaultCatalog != "" && version.DefaultCatalog != catalog) {
 			continue
 		}
-		ns := "polaris." + strings.Join(version.Namespace, ".")
+		ns := catalog + "." + strings.Join(version.Namespace, ".")
 		if !validNamespace(ns) {
 			ns = ""
 		}
@@ -233,7 +236,7 @@ func (v viewInfo) sparkDefinition() (string, string) {
 
 func (s *Server) view(w http.ResponseWriter, r *http.Request, x user) {
 	name := r.URL.Query().Get("name")
-	if !validTable(name) {
+	if !validTable(name) || !s.cfg.ownsResource(name) {
 		reply(w, 400, nil, "invalid view")
 		return
 	}
@@ -274,7 +277,8 @@ func (s *Server) mutateCatalog(w http.ResponseWriter, r *http.Request, x user) {
 	if !decode(w, r, &change) {
 		return
 	}
-	if !(change.Scope == "table" && validTable(change.Name) || change.Scope == "namespace" && validNamespace(change.Name)) || len(change.Comment) > 1024 {
+	if !s.cfg.ownsResource(change.Name) ||
+		!(change.Scope == "table" && validTable(change.Name) || change.Scope == "namespace" && validNamespace(change.Name)) || len(change.Comment) > 1024 {
 		reply(w, 400, nil, "invalid catalog resource")
 		return
 	}
@@ -283,7 +287,7 @@ func (s *Server) mutateCatalog(w http.ResponseWriter, r *http.Request, x user) {
 	switch change.Operation {
 	case "create":
 		scope, resource = "namespace", namespaceOf(change.Name)
-		if resource == "polaris" {
+		if resource == s.cfg.catalogName() {
 			scope = "catalog"
 		}
 	case "delete":

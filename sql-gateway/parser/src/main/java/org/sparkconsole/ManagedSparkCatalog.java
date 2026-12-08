@@ -1,13 +1,49 @@
 package org.sparkconsole;
 
 import java.util.Arrays;
+import java.util.Map;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.spark.SparkCatalog;
 import org.apache.iceberg.spark.source.SparkTable;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
+import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
 import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.StagedTable;
 import org.apache.spark.sql.connector.catalog.Table;
+import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.StructType;
 
 public final class ManagedSparkCatalog extends SparkCatalog {
+    @Override
+    public StagedTable stageCreateOrReplace(Identifier identifier, StructType schema, Transform[] transforms, Map<String, String> props) {
+        var policy = DriverPolicy.current();
+        var name = buildIdentifier(identifier).toString();
+        try {
+            if ("00000000-0000-0000-0000-000000000000".equals(policy.binding("@create:" + name))) {
+                return super.stageCreate(identifier, schema, transforms, props);
+            }
+            return stageReplace(identifier, schema, transforms, props);
+        } catch (NoSuchTableException | TableAlreadyExistsException conflict) {
+            throw new IllegalArgumentException("Iceberg replacement target changed before staging", conflict);
+        }
+    }
+
+    @Override
+    public StagedTable stageReplace(Identifier identifier, StructType schema, Transform[] transforms, Map<String, String> props)
+            throws NoSuchTableException {
+        var policy = DriverPolicy.current();
+        var name = buildIdentifier(identifier).toString();
+        var expected = policy.binding("@replace:" + name);
+        if (expected == null || !expected.equals(policy.binding(name))) throw DriverPolicy.denied();
+        var staged = super.stageReplace(identifier, schema, transforms, props);
+        if (!(staged instanceof SparkTable) || !(((SparkTable)staged).table() instanceof HasTableOperations) ||
+                !expected.equals(((HasTableOperations)((SparkTable)staged).table()).operations().current().uuid())) {
+            staged.abortStagedChanges();
+            throw DriverPolicy.denied();
+        }
+        return staged;
+    }
+
     @Override
     public Table loadTable(Identifier identifier) throws NoSuchTableException {
         var parts = identifier.namespace();

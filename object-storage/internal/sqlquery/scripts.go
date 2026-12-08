@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Split Spark statements before parsing so quotes and comments can contain semicolons.
@@ -134,6 +136,7 @@ func utf16Length(text string) int {
 type planningContext struct {
 	namespace string
 	tempViews map[string][]objectAccess
+	wapBranch bool
 }
 
 func (scope *planningContext) apply(plan statementPlan) {
@@ -143,33 +146,33 @@ func (scope *planningContext) apply(plan statementPlan) {
 	case "temp":
 		scope.tempViews[plan.Value] = plan.Access
 	}
-}
-
-func (s *Server) policyVersion(ctx context.Context, x user) (string, error) {
-	grants, err := s.grantsFor(ctx, x, false)
-	if err != nil {
-		return "", err
+	for _, ref := range plan.References {
+		switch ref.Kind {
+		case "wapBranch":
+			scope.wapBranch = true
+		case "wapBranchReset":
+			scope.wapBranch = false
+		}
 	}
-	versions := make([]string, 0, len(grants))
-	for _, grant := range grants {
-		versions = append(versions, grant.version)
-	}
-	return fingerprint(strings.Join(versions, "\n")), nil
 }
 
 func (s *Server) checkAuthorization(ctx context.Context, job work) error {
-	if job.Policy != "" {
-		now, err := s.policyVersion(ctx, job.x)
-		if err != nil || now != job.Policy {
-			return errors.New("SQL policy changed")
+	plan := job.q.statementPlan()
+	original := job.UUIDs
+	if plan.Kind == "script" {
+		err := s.db.QueryRow(ctx, `SELECT statement_plan,table_uuids FROM console_sql_queries WHERE parent_id=$1 AND state='running'`, job.q.ID).Scan(&plan, &original)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
 		}
-		return nil
+		if err != nil {
+			return err
+		}
 	}
-	ids, err := s.authorize(ctx, job.x, job.q.statementPlan().Access)
-	if err != nil || !slices.Equal(ids, job.UUIDs) {
-		return errors.New("SQL permission changed")
+	grants, err := s.authorize(ctx, job.x, plan.Access)
+	if err == nil && !grantBindingsMatch(grants, original) {
+		return errors.New("SQL object binding changed")
 	}
-	return nil
+	return err
 }
 
 func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
@@ -212,10 +215,12 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 			Plan: &plan, Catalog: parent.q.Catalog, Tables: names, Write: write, Ordinal: index + 1,
 		}, SQL: sql, UUIDs: ids, x: parent.x, Policy: parent.Policy}
 		err = s.db.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,
-			tables,table_uuids,catalog,write_table,statement_plan,parent_id,ordinal,state,started_at)
-			SELECT gen_random_uuid(),tenant,user_id,actor_name,'',$2,gen_random_uuid(),$3,$4,catalog,$5,$6,id,$7,'running',now()
+			tables,table_uuids,catalog,write_table,statement_plan,parent_id,ordinal,state,started_at,
+			statement_preview,statement_type,operation_name,target_resources)
+			SELECT gen_random_uuid(),tenant,user_id,actor_name,$12,$2,gen_random_uuid(),$3,$4,catalog,$5,$6,id,$7,'running',now(),$8,$9,$10,$11
 			FROM console_sql_queries WHERE id=$1 AND state='running' AND NOT cancel_requested AND worker_deadline>now()
-			RETURNING id::text`, parent.q.ID, fingerprint(sql), names, ids, write, plan, job.q.Ordinal).Scan(&job.q.ID)
+			RETURNING id::text`, parent.q.ID, fingerprint(sql), names, ids, write, plan, job.q.Ordinal,
+			statementPreview(sql), plan.historyType(), plan.historyOperation(), mergeResourceNames(nil, plan.targetsForHistory()), sql).Scan(&job.q.ID)
 		if err != nil {
 			dbError(err)
 			return false, failedDuring("audit", errors.New("could not record SQL statement"))
@@ -230,6 +235,7 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 				stepErr = failedDuring("authorization", err)
 			} else {
 				output, stepErr = s.executeStatement(ctx, job, p, session, parent.q.ID, bindings)
+				stepErr = executionError(ctx, stepErr)
 			}
 		}
 		finished, err := s.finishStep(parent, job, output, stepErr, index == len(statements)-1)
@@ -254,20 +260,24 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 	defer tx.Rollback(ctx)
 	state, result, message := "succeeded", "SUCCESS", ""
 	if failure != nil {
-		state, result, message = "failed", "FAILED", failure.Error()
+		diagnose(&output, failure)
+		state, result, message = "failed", "FAILED", limitText(redactDiagnostic(failure.Error()), 1100)
 	}
 	var duration int64
 	columns, _ := json.Marshal(output.Columns)
 	err = tx.QueryRow(ctx, `UPDATE console_sql_queries step SET state=CASE WHEN parent.cancel_requested THEN 'cancelled' ELSE $3 END,
 		columns=$4,rows=$5,pages=$6,truncated=$7,message=$8,operation=$10,
+		finished_at=now(),duration_ms=(extract(epoch FROM now()-step.started_at)*1000)::bigint,
+		error_class=$11,error_summary=$12,driver_log=$13,
 		expires_at=CASE WHEN $3='succeeded' AND NOT parent.cancel_requested AND $4::jsonb<>'null'::jsonb
 			THEN now()+make_interval(secs=>$9) END,
 		cleanup_after=CASE WHEN $3<>'succeeded' OR parent.cancel_requested THEN now()+interval '30 seconds'
 			WHEN $6>0 THEN now()+make_interval(secs=>$9) END
 		FROM console_sql_queries parent WHERE step.id=$1 AND parent.id=$2 AND step.parent_id=parent.id
 			AND step.state='running' AND parent.state='running' AND parent.worker_deadline>now()
-		RETURNING step.state,(extract(epoch FROM now()-step.started_at)*1000)::bigint`, step.q.ID, parent.q.ID,
-		state, columns, output.Rows, output.Pages, output.Truncated, message, s.cfg.Retention.Seconds(), output.Operation).Scan(&state, &duration)
+		RETURNING step.state,step.duration_ms`, step.q.ID, parent.q.ID,
+		state, columns, output.Rows, output.Pages, output.Truncated, message, s.cfg.Retention.Seconds(), output.Operation,
+		output.ErrorClass, output.ErrorSummary, output.DriverLog).Scan(&state, &duration)
 	if state == "cancelled" {
 		result = "FAILED"
 		failure = failedDuring("cancelled", errors.New("SQL run cancelled"))
@@ -280,6 +290,11 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 		}, failure)
 	}
 	terminal := failure != nil || last
+	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE console_sql_queries SET target_resources=ARRAY(
+			SELECT DISTINCT name FROM unnest(target_resources || $2::text[]) AS names(name) ORDER BY name LIMIT 128
+		),rows=rows+$3 WHERE id=$1`, parent.q.ID, mergeResourceNames(nil, step.q.statementPlan().targetsForHistory()), output.Rows)
+	}
 	if err == nil && terminal {
 		if failure != nil {
 			failure = fmt.Errorf("Statement %d: %w", step.q.Ordinal, failure)
@@ -296,16 +311,16 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 	return terminal, nil
 }
 
-func (s *Server) querySteps(ctx context.Context, x user, id string) ([]query, error) {
+func (s *Server) querySteps(ctx context.Context, x user, id, owner string) ([]query, error) {
 	rows, err := s.db.Query(ctx, `SELECT `+queryFields+` FROM console_sql_queries
-		WHERE parent_id=$1 AND tenant=$2 AND user_id=$3 ORDER BY ordinal`, id, x.Tenant, x.ID)
+		WHERE parent_id=$1 AND tenant=$2 AND user_id=$3 ORDER BY ordinal`, id, x.Tenant, owner)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var steps []query
 	for rows.Next() {
-		out, _, err := scanQuery(rows)
+		out, _, err := scanQuery(rows, false)
 		if err != nil {
 			return nil, err
 		}
@@ -325,6 +340,9 @@ func (s *Server) planStatement(ctx context.Context, sql string, scope planningCo
 	for _, target := range plan.Access {
 		if target.Scope != "temp" {
 			targets = append(targets, target)
+			if scope.wapBranch && target.Scope == "table" && target.BranchTable == "" && target.Action != "read" && validBranchAction(target.Action) {
+				targets = append(targets, objectAccess{Scope: "table", Action: "branchWrite", Resource: target.Resource})
+			}
 			continue
 		}
 		targets = append(targets, scope.tempViews[target.Resource]...)
@@ -336,8 +354,36 @@ func (s *Server) planStatement(ctx context.Context, sql string, scope planningCo
 	resolved, err := s.resolveViews(ctx, plan.Access)
 	if err == nil {
 		plan.Access = resolved
+		err = s.resolveReplacement(ctx, &plan)
 	}
 	return plan, err
+}
+
+func (s *Server) resolveReplacement(ctx context.Context, plan *statementPlan) error {
+	for i, target := range plan.Targets {
+		if target.Type != "replace" && target.Type != "replaceOrCreate" {
+			continue
+		}
+		catalog, err := s.clients.catalog(ctx)
+		if err != nil {
+			return err
+		}
+		table, err := catalog.table(ctx, target.Resource)
+		if isCatalogNotFound(err) && target.Type == "replaceOrCreate" {
+			plan.Risks = slices.DeleteFunc(plan.Risks, func(risk statementRisk) bool {
+				return risk.Kind == "replace-table" && risk.Resource == target.Resource
+			})
+			continue
+		}
+		if err != nil {
+			return errors.New("managed Iceberg replacement target is unavailable")
+		}
+		plan.Targets[i].UUID = table.UUID
+		for _, action := range []string{"overwrite", "metadataWrite"} {
+			plan.Access = append(plan.Access, objectAccess{Scope: "table", Action: action, Resource: target.Resource})
+		}
+	}
+	return nil
 }
 
 func (s *Server) resolveViews(ctx context.Context, requested []objectAccess) ([]objectAccess, error) {
@@ -389,7 +435,7 @@ func (s *Server) resolveViews(ctx context.Context, requested []objectAccess) ([]
 		if target.Action == "metadataRead" {
 			return nil
 		}
-		sql, namespace := info.sparkDefinition()
+		sql, namespace := info.sparkDefinition(s.cfg.catalogName())
 		parsed, err := s.clients.parse(ctx, sql, planningContext{namespace: namespace})
 		if err != nil || parsed.Kind != "query" {
 			return errors.New("unsupported Spark view definition")

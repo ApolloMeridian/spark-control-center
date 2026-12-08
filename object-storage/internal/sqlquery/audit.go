@@ -51,12 +51,12 @@ type sqlAuditDetails struct {
 	EngineSucceeded      bool               `json:"engineSucceeded,omitempty"`
 }
 
-func auditedObjectUUIDs(bindings string) map[string]string {
+func auditedObjectUUIDs(catalog, bindings string) map[string]string {
 	result := map[string]string{}
 	for _, binding := range strings.Split(bindings, ",") {
 		name, identity, _ := strings.Cut(binding, "=")
 		uid, kind, _ := strings.Cut(identity, ":")
-		if resource := "polaris." + name; validTable(resource) && uuidPattern.MatchString(uid) && kind != "metadata" {
+		if resource := catalog + "." + name; validTable(resource) && uuidPattern.MatchString(uid) && kind != "metadata" {
 			result[resource] = uid
 		}
 	}
@@ -132,10 +132,7 @@ func auditSQL(ctx context.Context, tx pgx.Tx, x user, id, action, result string,
 		default:
 			event.Phase = "execution"
 		}
-		reason = failure.Error()
-		if len(reason) > 512 {
-			reason = strings.ToValidUTF8(reason[:512], "")
-		}
+		reason = limitText(redactDiagnostic(failure.Error()), 256)
 		detail += " phase=" + event.Phase
 	}
 	if setting != "" {

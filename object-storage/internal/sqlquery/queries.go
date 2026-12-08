@@ -9,21 +9,51 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
+const historyTypeField = `COALESCE(NULLIF(statement_type,''),CASE
+  WHEN statement_count>1 THEN 'SCRIPT'
+  WHEN statement_plan->>'statementType'='CallStatement' THEN 'MAINTENANCE'
+  WHEN COALESCE(statement_plan->>'Kind',statement_plan->>'kind')='query' THEN 'SELECT'
+  WHEN statement_plan->>'statementType' IN ('InsertIntoStatement','DeleteFromTable','UpdateTable','MergeIntoTable','TruncateTable') THEN 'DML'
+  WHEN statement_plan IS NOT NULL THEN 'DDL' ELSE '' END)`
+
 const queryFields = `id::text,state,tables,columns,rows,pages,truncated,message,operation,created_at,expires_at,table_uuids,catalog,write_table,statement_plan,ordinal,
   CASE WHEN statement_count>1 AND EXISTS(SELECT 1 FROM console_sql_queries child
        WHERE child.parent_id=console_sql_queries.id AND child.state='succeeded' AND child.expires_at<=now()) THEN 'expired'
        WHEN state <> 'succeeded' OR expires_at IS NULL OR (pages=0 AND columns IN ('[]'::jsonb,'null'::jsonb)) THEN 'none'
-       WHEN expires_at <= now() THEN 'expired' ELSE 'available' END`
+       WHEN expires_at <= now() THEN 'expired' ELSE 'available' END,
+  error_class,COALESCE(NULLIF(error_summary,''),NULLIF(message,''),''),driver_log<>'',
+  started_at,finished_at,duration_ms,actor_name,user_id,
+  COALESCE(NULLIF(statement_preview,''),left(statement,320)),
+  ` + historyTypeField + `,
+  operation_name,CASE WHEN cardinality(target_resources)>0 THEN target_resources
+      WHEN write_table<>'' THEN array_prepend(write_table,tables) ELSE tables END,statement_count`
 
-func scanQuery(row pgx.Row) (query, []string, error) {
+const detailedQueryFields = queryFields + `,driver_log`
+
+func scanQuery(row pgx.Row, detail bool) (query, []string, error) {
 	var q query
 	var ids []string
-	err := row.Scan(&q.ID, &q.State, &q.Tables, &q.Columns, &q.Rows, &q.Pages, &q.Truncated, &q.Message, &q.Operation, &q.Created, &q.Expires, &ids, &q.Catalog, &q.Write, &q.Plan, &q.Ordinal, &q.ResultState)
+	fields := []any{&q.ID, &q.State, &q.Tables, &q.Columns, &q.Rows, &q.Pages, &q.Truncated, &q.Message, &q.Operation, &q.Created, &q.Expires, &ids, &q.Catalog, &q.Write, &q.Plan, &q.Ordinal, &q.ResultState,
+		&q.ErrorClass, &q.ErrorSummary, &q.HasDriverLog, &q.Started, &q.Finished, &q.DurationMS, &q.ActorName, &q.OwnerID, &q.Preview, &q.StatementType, &q.OperationName, &q.TargetResources, &q.StatementCount}
+	if detail {
+		fields = append(fields, &q.DriverLog)
+	}
+	err := row.Scan(fields...)
+	q.Preview = limitText(redactDiagnostic(q.Preview), 512)
+	q.ErrorSummary = limitText(redactDiagnostic(q.ErrorSummary), 1024)
+	if q.Plan != nil {
+		for _, reference := range q.Plan.References {
+			if reference.Kind == "safetyDefault" {
+				q.SafetyDefaults = append(q.SafetyDefaults, reference.Value)
+			}
+		}
+	}
 	return q, ids, err
 }
 
@@ -36,7 +66,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	if !decode(w, r, &input) {
 		return
 	}
-	if len(input.SQL) > 32768 || strings.Contains(input.SQL, "${") || !uuidPattern.MatchString(input.RequestID) || len(input.AcknowledgedRisks) > 20 {
+	if len(input.SQL) > 32768 || strings.IndexByte(input.SQL, 0) >= 0 || !uuidPattern.MatchString(input.RequestID) || len(input.AcknowledgedRisks) > 20 {
 		reply(w, 400, nil, "invalid SQL or request ID")
 		return
 	}
@@ -53,6 +83,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	ids := []string{}
 	var policy string
 	var risks []statementRisk
+	var resources []string
 	if len(statements) == 1 {
 		plan, err = s.planStatement(ctx, statements[0].text, planningContext{})
 		if err != nil {
@@ -78,15 +109,12 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 				return
 			}
 			risks = append(risks, numberedRisks(step.Risks, i+1)...)
+			resources = mergeResourceNames(resources, step.targetsForHistory())
 			scope.apply(step)
 		}
 		plan.Risks = risks
-		policy, err = s.policyVersion(ctx, x)
-		if err != nil {
-			reply(w, 503, nil, "SQL permissions unavailable")
-			return
-		}
 	}
+	resources = mergeResourceNames(resources, plan.targetsForHistory())
 	acknowledged := make([]string, 0, len(risks))
 	for _, risk := range risks {
 		if !slices.Contains(input.AcknowledgedRisks, risk.token()) {
@@ -130,12 +158,12 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 503, nil, "query queue unavailable")
 		return
 	}
-	if pending >= 64 || ownerPending >= 3 {
+	if pending >= 64 || ownerPending >= max(3, s.cfg.PerUser*2) {
 		reply(w, 429, nil, "query queue is full")
 		return
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version,acknowledged_risks)
-		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy, acknowledged).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version,acknowledged_risks,statement_preview,statement_type,operation_name,target_resources)
+		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy, acknowledged, statementPreview(input.SQL), plan.historyType(), plan.historyOperation(), resources).Scan(&id)
 	if err == nil {
 		event := sqlAuditDetails{RequestFingerprint: hash, State: "queued", Plan: plan}
 		if len(statements) > 1 {
@@ -187,7 +215,66 @@ func (s *Server) owned(r *http.Request, x user) (query, []string, error) {
 	if !uuidPattern.MatchString(id) {
 		return query{}, nil, pgx.ErrNoRows
 	}
-	return scanQuery(s.db.QueryRow(r.Context(), `SELECT `+queryFields+` FROM console_sql_queries WHERE id=$1 AND tenant=$2 AND user_id=$3`, id, x.Tenant, x.ID))
+	return scanQuery(s.db.QueryRow(r.Context(), `SELECT `+queryFields+` FROM console_sql_queries WHERE id=$1 AND tenant=$2 AND user_id=$3`, id, x.Tenant, x.ID), false)
+}
+
+func statementPreview(sql string) string {
+	return limitText(strings.TrimSpace(redactDiagnostic(sql)), 512)
+}
+
+func (plan statementPlan) historyType() string {
+	switch {
+	case plan.Kind == "script":
+		return "SCRIPT"
+	case plan.StatementType == "CallStatement":
+		return "MAINTENANCE"
+	case plan.Kind == "query":
+		return "SELECT"
+	case slices.Contains([]string{"InsertIntoStatement", "DeleteFromTable", "UpdateTable", "MergeIntoTable", "TruncateTable"}, plan.StatementType):
+		return "DML"
+	default:
+		return "DDL"
+	}
+}
+
+func (plan statementPlan) historyOperation() string {
+	if plan.Operation != "" {
+		return plan.Operation
+	}
+	if plan.StatementType == "" {
+		return plan.historyType()
+	}
+	var words strings.Builder
+	for i, ch := range plan.StatementType {
+		if i > 0 && ch >= 'A' && ch <= 'Z' {
+			words.WriteByte(' ')
+		}
+		words.WriteRune(ch)
+	}
+	return strings.ToUpper(words.String())
+}
+
+func (plan statementPlan) targetsForHistory() []string {
+	names, write := plan.resources()
+	if write != "" {
+		names = append(names, write)
+	}
+	for _, target := range plan.Targets {
+		names = append(names, target.Resource)
+	}
+	return names
+}
+
+func mergeResourceNames(names, extra []string) []string {
+	if names == nil {
+		names = []string{}
+	}
+	for _, name := range extra {
+		if !slices.Contains(names, name) && len(names) < 128 {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (s *Server) canRead(ctx context.Context, x user, q query, ids []string) bool {
@@ -198,7 +285,19 @@ func (s *Server) canRead(ctx context.Context, x user, q query, ids []string) boo
 		return false
 	}
 	now, err := s.authorize(ctx, x, q.statementPlan().Access)
-	return err == nil && slices.Equal(now, ids)
+	return err == nil && grantBindingsMatch(now, ids)
+}
+
+func grantBindingsMatch(current, original []string) bool {
+	if len(current) != len(original) {
+		return false
+	}
+	for i, g := range current {
+		if pinned := tableUUID(g); pinned != "" && pinned != tableUUID(original[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (q query) statementPlan() statementPlan {
@@ -258,23 +357,85 @@ func (plan statementPlan) resources() ([]string, string) {
 }
 
 func (s *Server) history(w http.ResponseWriter, r *http.Request, x user) {
-	offset := 0
-	paged := r.URL.Query().Has("page")
-	if paged {
-		page, err := strconv.Atoi(r.URL.Query().Get("page"))
-		if err != nil || page < 1 || page > 100000 {
-			reply(w, 400, nil, "invalid history page")
-			return
+	params := r.URL.Query()
+	page, size := 1, 20
+	for _, field := range []struct {
+		name string
+		to   *int
+	}{{"page", &page}, {"pageSize", &size}} {
+		if raw := params.Get(field.name); raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 1 || value > 100000 {
+				reply(w, 400, nil, "invalid history pagination")
+				return
+			}
+			*field.to = value
 		}
-		offset = (page - 1) * 10
 	}
-	limit := 100
-	if paged {
-		limit = 11
+	if !slices.Contains([]int{10, 20, 50}, size) {
+		reply(w, 400, nil, "invalid history page size")
+		return
 	}
-	rows, err := s.db.Query(r.Context(), `SELECT `+queryFields+` FROM console_sql_queries
-		WHERE tenant=$1 AND user_id=$2 AND parent_id IS NULL AND created_at >= now()-make_interval(secs=>$5)
-		ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4`, x.Tenant, x.ID, limit, offset, s.cfg.HistoryRetention.Seconds())
+	tenantScope := params.Get("scope") == "tenant"
+	if tenantScope && !x.Manager {
+		reply(w, 403, nil, "tenant SQL history requires SQL management permission")
+		return
+	}
+	states := []string{}
+	if raw := params.Get("state"); raw != "" {
+		states = strings.Split(raw, ",")
+		for _, state := range states {
+			if !slices.Contains([]string{"queued", "running", "succeeded", "failed", "cancelled", "interrupted"}, state) {
+				reply(w, 400, nil, "invalid history state")
+				return
+			}
+		}
+	}
+	kind, keyword := params.Get("type"), strings.TrimSpace(params.Get("q"))
+	if len(keyword) > 256 || strings.IndexByte(keyword, 0) >= 0 ||
+		!slices.Contains([]string{"", "SELECT", "DDL", "DML", "MAINTENANCE", "SCRIPT"}, kind) {
+		reply(w, 400, nil, "invalid history search")
+		return
+	}
+	var from, to *time.Time
+	for _, filter := range []struct {
+		name  string
+		value **time.Time
+	}{{"from", &from}, {"to", &to}} {
+		if raw := params.Get(filter.name); raw != "" {
+			at, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				reply(w, 400, nil, "invalid history time range")
+				return
+			}
+			*filter.value = &at
+		}
+	}
+	if from != nil && to != nil && from.After(*to) {
+		reply(w, 400, nil, "invalid history time range")
+		return
+	}
+	filter := ` FROM console_sql_queries WHERE tenant=$1 AND ($3 OR user_id=$2) AND parent_id IS NULL
+		AND created_at>=now()-make_interval(secs=>$4)
+		AND (cardinality($5::text[])=0 OR state=ANY($5))
+		AND ($6='' OR ` + historyTypeField + `=$6)
+		AND ($7='' OR strpos(lower(statement),lower($7))>0 OR strpos(lower(array_to_string(target_resources || tables,' ') || ' ' || write_table),lower($7))>0
+			OR strpos(lower(error_class || ' ' || error_summary || ' ' || operation_name),lower($7))>0)
+		AND ($8::timestamptz IS NULL OR created_at >= $8) AND ($9::timestamptz IS NULL OR created_at <= $9)`
+	args := []any{x.Tenant, x.ID, tenantScope, s.cfg.HistoryRetention.Seconds(), states, kind, keyword, from, to}
+	tx, err := s.db.BeginTx(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		reply(w, 503, nil, "query history unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var total int
+	if err := tx.QueryRow(r.Context(), "SELECT count(*)"+filter, args...).Scan(&total); err != nil {
+		reply(w, 503, nil, "query history unavailable")
+		return
+	}
+	rows, err := tx.Query(r.Context(), "SELECT "+queryFields+filter+
+		" ORDER BY created_at DESC,id DESC LIMIT $10 OFFSET $11", append(args, size, (page-1)*size)...)
 	if err != nil {
 		reply(w, 503, nil, "query history unavailable")
 		return
@@ -282,7 +443,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request, x user) {
 	defer rows.Close()
 	all := []query{}
 	for rows.Next() {
-		q, _, err := scanQuery(rows)
+		q, _, err := scanQuery(rows, false)
 		if err != nil {
 			reply(w, 503, nil, "query history unavailable")
 			return
@@ -295,11 +456,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 503, nil, "query history unavailable")
 		return
 	}
-	if paged {
-		reply(w, 200, map[string]any{"queries": all[:min(len(all), 10)], "hasNext": len(all) > 10}, "")
-	} else {
-		reply(w, 200, all, "")
-	}
+	reply(w, 200, map[string]any{"queries": all, "total": total, "page": page, "pageSize": size, "hasNext": page*size < total}, "")
 }
 
 func (s *Server) statementText(w http.ResponseWriter, r *http.Request, x user) {
@@ -310,7 +467,7 @@ func (s *Server) statementText(w http.ResponseWriter, r *http.Request, x user) {
 	}
 	var statement string
 	err := s.db.QueryRow(r.Context(), `SELECT statement FROM console_sql_queries
-		WHERE id=$1 AND tenant=$2 AND user_id=$3 AND created_at >= now()-make_interval(secs=>$4)`, id, x.Tenant, x.ID, s.cfg.HistoryRetention.Seconds()).Scan(&statement)
+		WHERE id=$1 AND tenant=$2 AND (user_id=$3 OR $5) AND created_at >= now()-make_interval(secs=>$4)`, id, x.Tenant, x.ID, s.cfg.HistoryRetention.Seconds(), x.Manager).Scan(&statement)
 	if errors.Is(err, pgx.ErrNoRows) {
 		reply(w, 404, nil, "query not found")
 	} else if err != nil {
@@ -321,19 +478,26 @@ func (s *Server) statementText(w http.ResponseWriter, r *http.Request, x user) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request, x user) {
-	q, ids, err := s.owned(r, x)
+	id := r.PathValue("id")
+	if !uuidPattern.MatchString(id) {
+		reply(w, 404, nil, "query not found")
+		return
+	}
+	q, ids, err := scanQuery(s.db.QueryRow(r.Context(), `SELECT `+detailedQueryFields+` FROM console_sql_queries
+		WHERE id=$1 AND tenant=$2 AND (user_id=$3 OR $4)
+		AND created_at >= now()-make_interval(secs=>$5)`, id, x.Tenant, x.ID, x.Manager, s.cfg.HistoryRetention.Seconds()), true)
 	if err != nil {
 		reply(w, 404, nil, "query not found")
 		return
 	}
-	if q.State == "succeeded" && !s.canRead(r.Context(), x, q, ids) {
+	if q.State == "succeeded" && (q.OwnerID != x.ID || !s.canRead(r.Context(), x, q, ids)) {
 		q.Columns, q.Pages = nil, 0
 		if q.ResultState == "available" {
 			q.ResultState = "unavailable"
 		}
 	}
 	if q.Plan != nil && q.Plan.Kind == "script" {
-		q.Steps, err = s.querySteps(r.Context(), x, q.ID)
+		q.Steps, err = s.querySteps(r.Context(), x, q.ID, q.OwnerID)
 		if err != nil {
 			reply(w, 503, nil, "SQL statement history unavailable")
 			return
@@ -377,7 +541,8 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request, x user) {
 	}
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `UPDATE console_sql_queries SET cancel_requested=true,
-		state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END
+		state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,
+		finished_at=CASE WHEN state='queued' THEN now() ELSE finished_at END
 		WHERE id=$1 AND tenant=$2 AND user_id=$3 AND parent_id IS NULL AND NOT cancel_requested AND state IN ('queued','running')`, id, x.Tenant, x.ID)
 	if err == nil && tag.RowsAffected() == 0 {
 		reply(w, 409, nil, "query is not cancellable")
@@ -427,13 +592,13 @@ func (s *Server) claim(ctx context.Context) (work, error) {
 	}
 	var job work
 	err = tx.QueryRow(ctx, `WITH next AS (
-	  SELECT q.id FROM console_sql_queries q WHERE q.state='queued' AND q.parent_id IS NULL AND NOT EXISTS(
-	   SELECT 1 FROM console_sql_queries r WHERE r.parent_id IS NULL AND r.state='running' AND r.tenant=q.tenant AND r.user_id=q.user_id)
+	  SELECT q.id FROM console_sql_queries q WHERE q.state='queued' AND q.parent_id IS NULL AND
+	   (SELECT count(*) FROM console_sql_queries r WHERE r.parent_id IS NULL AND r.state='running' AND r.tenant=q.tenant AND r.user_id=q.user_id) < $2
 	   AND (SELECT count(*) FROM console_sql_queries WHERE state='running' AND parent_id IS NULL) < $1
 	  ORDER BY q.created_at LIMIT 1 FOR UPDATE SKIP LOCKED
 	) UPDATE console_sql_queries q SET state='running',started_at=now(),worker_deadline=now()+interval '20 seconds'
 	  FROM next WHERE q.id=next.id
-	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version,q.acknowledged_risks`, s.cfg.Workers).Scan(
+	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version,q.acknowledged_risks`, s.cfg.Workers, s.cfg.PerUser).Scan(
 		&job.q.ID, &job.x.Tenant, &job.x.ID, &job.x.Name, &job.SQL, &job.q.Tables, &job.UUIDs, &job.q.Catalog, &job.q.Write, &job.q.Plan, &job.Policy, &job.AcknowledgedRisks)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return work{}, err
@@ -446,6 +611,15 @@ func (s *Server) claim(ctx context.Context) (work, error) {
 }
 
 func (s *Server) dispatch(ctx context.Context) {
+	defer close(s.dispatchDone)
+	var jobs sync.WaitGroup
+	workerContext, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	defer func() {
+		timer := time.AfterFunc(18*time.Second, stopWorkers)
+		jobs.Wait()
+		timer.Stop()
+		stopWorkers()
+	}()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -466,14 +640,16 @@ func (s *Server) dispatch(ctx context.Context) {
 			continue
 		}
 		s.workers <- struct{}{}
+		jobs.Add(1)
 		go func() {
+			defer jobs.Done()
 			defer func() { <-s.workers; s.notify() }()
-			s.run(ctx, job)
+			s.run(workerContext, job)
 		}()
 	}
 }
 
-func (s *Server) keepLease(ctx context.Context, job work, stop context.CancelFunc) {
+func (s *Server) keepLease(ctx context.Context, job work, stop context.CancelCauseFunc) {
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -488,8 +664,12 @@ func (s *Server) keepLease(ctx context.Context, job work, stop context.CancelFun
 		tag, lease := s.db.Exec(step, `UPDATE console_sql_queries SET worker_deadline=now()+interval '20 seconds'
 			WHERE id=$1 AND state='running' AND NOT cancel_requested AND worker_deadline>now()`, job.q.ID)
 		cancel()
-		if auth != nil || err != nil || lease != nil || tag.RowsAffected() != 1 {
-			stop()
+		if auth != nil || err != nil {
+			stop(failedDuring("authorization", errors.New("SQL access required by the running statement was revoked or could not be verified")))
+			return
+		}
+		if lease != nil || tag.RowsAffected() != 1 {
+			stop(context.Canceled)
 			return
 		}
 	}
@@ -515,19 +695,22 @@ func (s *Server) finishInTx(ctx context.Context, tx pgx.Tx, job work, q query, f
 	state, result := "succeeded", "SUCCESS"
 	message := ""
 	if failure != nil {
-		state, result, message = "failed", "FAILED", failure.Error()
+		diagnose(&q, failure)
+		state, result, message = "failed", "FAILED", limitText(redactDiagnostic(failure.Error()), 1100)
 	}
 	encoded, _ := json.Marshal(q.Columns)
 	var durationMS int64
 	var requestFingerprint string
 	var total int
 	err := tx.QueryRow(ctx, `UPDATE console_sql_queries SET state=CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
-		columns=$3,rows=$4,pages=$5,truncated=$6,message=CASE WHEN cancel_requested THEN '' ELSE $7 END,
+		columns=$3,rows=CASE WHEN statement_count>1 THEN rows ELSE $4 END,pages=$5,truncated=$6,message=CASE WHEN cancel_requested THEN '' ELSE $7 END,
+		finished_at=now(),duration_ms=COALESCE((extract(epoch FROM now()-started_at)*1000)::bigint,0),
+		error_class=$9,error_summary=$10,driver_log=$11,
 		expires_at=CASE WHEN NOT cancel_requested AND $2='succeeded' AND $3::jsonb<>'null'::jsonb THEN now()+make_interval(secs=>$8) END,
 		cleanup_after=CASE WHEN cancel_requested OR $2<>'succeeded' THEN now()+interval '30 seconds'
 			WHEN $5>0 THEN now()+make_interval(secs=>$8) END WHERE id=$1 AND state='running' AND worker_deadline>now()
-		RETURNING state, COALESCE((extract(epoch FROM now()-started_at)*1000)::bigint,0),fingerprint,statement_count`,
-		job.q.ID, state, encoded, q.Rows, q.Pages, q.Truncated, message, s.cfg.Retention.Seconds()).Scan(&state, &durationMS, &requestFingerprint, &total)
+		RETURNING state,duration_ms,fingerprint,statement_count`,
+		job.q.ID, state, encoded, q.Rows, q.Pages, q.Truncated, message, s.cfg.Retention.Seconds(), q.ErrorClass, q.ErrorSummary, q.DriverLog).Scan(&state, &durationMS, &requestFingerprint, &total)
 	if err != nil {
 		return err
 	}

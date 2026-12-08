@@ -41,6 +41,7 @@ it("keeps the workspace usable when the selected namespace has no child namespac
   const user = userEvent.setup();
   const fetchCatalog = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith("/catalog")) return Response.json({ name: "polaris" });
     if (url.pathname.endsWith("/namespaces")) {
       return Response.json(url.searchParams.has("parent") ? null : ["polaris.analytics"]);
     }
@@ -53,7 +54,7 @@ it("keeps the workspace usable when the selected namespace has no child namespac
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal("fetch", fetchCatalog);
-  renderWorkspace();
+  await act(async () => renderWorkspace());
 
   expect(fetchCatalog.mock.calls.some(([url]) => String(url).includes("/tables"))).toBe(false);
   await user.click(await screen.findByRole("button", { name: "Namespace polaris.analytics" }));

@@ -81,8 +81,8 @@ func (s *Server) sqlResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	select {
-	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
+	case s.sqlResultSlots <- struct{}{}:
+		defer func() { <-s.sqlResultSlots }()
 	default:
 		http.Error(w, "result storage busy", http.StatusTooManyRequests)
 		return

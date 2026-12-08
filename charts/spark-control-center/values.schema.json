@@ -22,6 +22,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 8 },
         "enabled": { "type": "boolean" },
         "image": {
           "type": "object",
@@ -35,6 +36,7 @@
         "catalog": {
           "type": "object", "additionalProperties": false,
           "properties": {
+            "name": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,127}$", "not": { "enum": ["spark_catalog", "global_temp", "system"] } },
             "url": { "type": "string" }, "realm": { "type": "string" },
             "warehouse": { "type": "string" }, "principalRole": { "type": "string" },
             "credentialsSecret": { "type": "string" }, "clientIDKey": { "type": "string", "minLength": 1 },
@@ -55,6 +57,8 @@
             "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
             "metadataBytes": { "type": "integer", "minimum": 8388608, "maximum": 134217728 },
             "workers": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "perUserConcurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "metadataConcurrency": { "type": "integer", "minimum": 1, "maximum": 32 },
             "queryTimeout": { "type": "string" },
             "resultTTL": { "type": "string" }
           }

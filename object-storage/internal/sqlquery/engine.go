@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,16 +28,47 @@ type engineResult struct {
 	Rows []engineRow `json:"rows"`
 }
 
-var sparkErrorClass = regexp.MustCompile(`\[([A-Z][A-Z0-9_]{2,70}(?:\.[A-Z0-9_]{1,70})?)\]`)
+func (s *Server) monitorEngineAuth(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	p := Profile{KyuubiUser: "console_00000000000000000000000000000000"}
+	for ctx.Err() == nil {
+		probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := s.clients.checkKyuubiAuth(probe, p)
+		cancel()
+		s.engineHealthMu.Lock()
+		s.engineHealthAt, s.engineHealthErr = time.Now(), err
+		s.engineHealthMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) engineAuthReady() error {
+	s.engineHealthMu.RLock()
+	defer s.engineHealthMu.RUnlock()
+	if s.engineHealthErr != nil {
+		return s.engineHealthErr
+	}
+	if time.Since(s.engineHealthAt) > 75*time.Second {
+		return errors.New("Kyuubi authentication verification is pending")
+	}
+	return nil
+}
 
 func (s *Server) run(ctx context.Context, job work) {
-	ctx, stop := context.WithTimeout(ctx, s.cfg.Timeout)
-	defer stop()
+	ctx, end := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer end()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	go s.keepLease(ctx, job, stop)
 	if job.q.statementPlan().Kind == "script" {
 		finished, err := s.executeScript(ctx, job)
 		if !finished {
-			s.finish(job, job.q, err)
+			s.finish(job, job.q, executionError(ctx, err))
 		}
 		return
 	}
@@ -49,17 +79,31 @@ func (s *Server) run(ctx context.Context, job work) {
 		job.SQL = statements[0]
 	}
 	q, err := s.execute(ctx, job)
-	s.finish(job, q, err)
+	s.finish(job, q, executionError(ctx, err))
+}
+
+func executionError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
 }
 
 func (s *Server) execute(ctx context.Context, job work) (query, error) {
-	parsed, err := s.clients.parse(ctx, job.SQL, planningContext{})
+	parsed, err := s.planStatement(ctx, job.SQL, planningContext{})
 	if err != nil {
 		return job.q, failedDuring("planning", err)
 	}
 	if err := checkRisks(parsed.Risks, 1, job.AcknowledgedRisks); err != nil {
 		return job.q, failedDuring("confirmation", err)
 	}
+	submitted := job.q.statementPlan()
+	if !slices.EqualFunc(submitted.Targets, parsed.Targets, func(a, b statementTarget) bool {
+		return a.Resource == b.Resource && a.Type == b.Type && a.UUID == b.UUID
+	}) {
+		return job.q, failedDuring("binding", errors.New("SQL target changed after submission"))
+	}
+	job.q.Plan = &parsed
 	bindings, err := s.bindQuery(ctx, job)
 	if err != nil {
 		return job.q, err
@@ -77,17 +121,15 @@ func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, stri
 	if _, err := s.actualUser(ctx, job.x.actor); err != nil {
 		return p, "", nil, errors.New("SQL access was revoked")
 	}
-	check, cancel := context.WithTimeout(ctx, 8*time.Second)
-	err := s.clients.checkKyuubiAuth(check, p)
-	cancel()
-	if err != nil {
+	if err := s.engineAuthReady(); err != nil {
 		return p, "", nil, err
 	}
 	var session handle
 	status, err := s.clients.engine(ctx, p, http.MethodPost, "/sessions", map[string]any{"configs": map[string]string{
-		"spark.sql.sparkconsole.session":           job.q.ID,
-		"spark.sql.iceberg.merge-schema":           "false",
-		"spark.sql.sources.partitionOverwriteMode": "dynamic",
+		"spark.sql.sparkconsole.session":            job.q.ID,
+		"spark.sql.iceberg.merge-schema":            "false",
+		"spark.sql.sources.partitionOverwriteMode":  "dynamic",
+		"spark.sql.thriftServer.incrementalCollect": "true",
 	}}, &session)
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return p, "", nil, fmt.Errorf("Kyuubi REST rejected the signed console identity (HTTP %d); verify the shared signing key", status)
@@ -101,15 +143,7 @@ func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, stri
 		defer cancel()
 		_, _ = s.clients.engine(cleanup, p, http.MethodDelete, sessionPath, nil, nil)
 	}
-	if err := s.verifyCatalogBinding(ctx, p, sessionPath); err != nil {
-		closeSession()
-		return p, "", nil, err
-	}
-	if err := s.verifySQLValue(ctx, p, sessionPath, "SELECT spark_console_guard_version()", "spark-console-driver-v5", 0); err != nil {
-		closeSession()
-		return p, "", nil, errors.New("Spark Driver Guard is unavailable")
-	}
-	if err := s.verifySetting(ctx, p, sessionPath, "spark.sql.sparkconsole.session", job.q.ID); err != nil {
+	if err := s.verifyDriver(ctx, p, sessionPath, job.q.ID); err != nil {
 		closeSession()
 		return p, "", nil, err
 	}
@@ -120,21 +154,19 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	q := job.q
 	plan := q.statementPlan()
 	if plan.Operation != "" || len(plan.References) != 0 {
-		q.AuditObjects = auditedObjectUUIDs(bindings)
+		q.AuditObjects = auditedObjectUUIDs(s.cfg.catalogName(), bindings)
 	}
 	if _, err := s.actualUser(ctx, job.x.actor); err != nil {
 		return q, errors.New("SQL access was revoked")
 	}
 	grants, err := s.authorize(ctx, job.x, plan.Access)
-	if err != nil || !slices.Equal(grants, job.UUIDs) {
+	if err != nil || !grantBindingsMatch(grants, job.UUIDs) {
 		return q, errors.New("table permission changed")
 	}
 	var operation handle
-	// Add a bounded top-level result limit only after the Spark parser has
-	// accepted a single read-only query. A newline terminates any SQL comment.
 	sql := job.SQL
-	if plan.Kind == "query" {
-		sql = "SELECT * FROM (\n" + sql + "\n) AS console_result LIMIT " + strconv.Itoa(s.cfg.MaxRows+1)
+	if plan.Rewrite != "" {
+		sql = plan.Rewrite
 	}
 	if err := s.installTicket(ctx, p, sessionPath, sessionID, job, sql, bindings); err != nil {
 		return q, err
@@ -168,6 +200,10 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 		return q, errors.New("could not record the operation")
 	}
 	if err := s.waitOperation(ctx, p, op); err != nil {
+		var failure engineFailure
+		if errors.As(err, &failure) || ctx.Err() != nil {
+			q.DriverLog = s.operationLog(p, op)
+		}
 		return q, err
 	}
 	finished = true
@@ -179,8 +215,11 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	var metadata struct {
 		Columns []column `json:"columns"`
 	}
-	if _, err := s.clients.engine(ctx, p, http.MethodGet, op+"/resultsetmetadata", nil, &metadata); err != nil ||
-		len(metadata.Columns) == 0 || len(metadata.Columns) > 512 {
+	status, err := s.clients.engine(ctx, p, http.MethodGet, op+"/resultsetmetadata", nil, &metadata)
+	if plan.Kind == "metadata" && (status == http.StatusNotFound || (err == nil && len(metadata.Columns) == 0)) {
+		return q, nil
+	}
+	if err != nil || len(metadata.Columns) == 0 || len(metadata.Columns) > 512 {
 		return q, errors.New("result schema unavailable or too wide")
 	}
 	q.Columns = metadata.Columns
@@ -192,7 +231,7 @@ func (s *Server) bindQuery(ctx context.Context, job work) (string, error) {
 	q := job.q
 	plan := q.statementPlan()
 	grants, err := s.authorize(ctx, job.x, plan.Access)
-	if err != nil || !slices.Equal(grants, job.UUIDs) {
+	if err != nil || !grantBindingsMatch(grants, job.UUIDs) {
 		return "", errors.New("table permission changed")
 	}
 	if len(grants) == 0 {
@@ -253,14 +292,20 @@ func (s *Server) bindQuery(ctx context.Context, job work) (string, error) {
 		if expected != "" && expected != uuid {
 			return "", errors.New("catalog object has been replaced")
 		}
-		binding := strings.TrimPrefix(name, "polaris.") + "=" + uuid + version
+		binding := withoutCatalog(name) + "=" + uuid + version
 		if !slices.Contains(bindings, binding) {
 			bindings = append(bindings, binding)
 		}
 		if target.Scope == "table" && target.Action == "snapshotRead" {
-			historical := "@history:" + strings.TrimPrefix(name, "polaris.") + "=" + uuid
+			historical := "@history:" + withoutCatalog(name) + "=" + uuid
 			if !slices.Contains(bindings, historical) {
 				bindings = append(bindings, historical)
+			}
+		}
+		if target.Scope == "table" && target.Action == "branchWrite" {
+			wap := "@wap:" + withoutCatalog(target.Resource) + "=" + uuid
+			if !slices.Contains(bindings, wap) {
+				bindings = append(bindings, wap)
 			}
 		}
 		if target.BranchTable != "" {
@@ -268,7 +313,7 @@ func (s *Server) bindQuery(ctx context.Context, job work) (string, error) {
 			if !ok || base != name || target.Scope != "table" {
 				return "", errors.New("invalid Iceberg branch binding")
 			}
-			branch := "@branch:" + strings.TrimPrefix(target.BranchTable, "polaris.") + "=" + uuid
+			branch := "@branch:" + withoutCatalog(target.BranchTable) + "=" + uuid
 			if !slices.Contains(bindings, branch) {
 				bindings = append(bindings, branch)
 			}
@@ -285,10 +330,24 @@ func (s *Server) bindQuery(ctx context.Context, job work) (string, error) {
 			if !ok || base != name || target.Scope != "table" {
 				return "", errors.New("invalid Iceberg metadata relation binding")
 			}
-			metadata := strings.TrimPrefix(target.MetadataTable, "polaris.") + "=" + uuid + ":metadata"
+			metadata := withoutCatalog(target.MetadataTable) + "=" + uuid + ":metadata"
 			if !slices.Contains(bindings, metadata) {
 				bindings = append(bindings, metadata)
 			}
+		}
+	}
+	for _, target := range plan.Targets {
+		if target.Type != "replace" && target.Type != "replaceOrCreate" {
+			continue
+		}
+		name := withoutCatalog(target.Resource)
+		if target.UUID != "" {
+			if tableUUIDs[target.Resource] != target.UUID {
+				return "", errors.New("replacement target identity changed")
+			}
+			bindings = append(bindings, "@replace:"+name+"="+target.UUID)
+		} else {
+			bindings = append(bindings, "@create:"+name+"=00000000-0000-0000-0000-000000000000")
 		}
 	}
 	if len(bindings) == 0 {
@@ -301,12 +360,7 @@ func (s *Server) waitOperation(ctx context.Context, p Profile, path string) erro
 	ticker := time.NewTicker(350 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		var status struct {
-			State   string          `json:"state"`
-			User    string          `json:"sessionUser"`
-			Message json.RawMessage `json:"message"`
-			Error   json.RawMessage `json:"error"`
-		}
+		var status engineEvent
 		if _, err := s.clients.engine(ctx, p, http.MethodGet, path+"/event", nil, &status); err != nil {
 			return err
 		}
@@ -318,12 +372,7 @@ func (s *Server) waitOperation(ctx context.Context, p Profile, path string) erro
 			return nil
 		case "INITIALIZED", "PENDING", "RUNNING", "COMPILED", "UNKNOWN":
 		default:
-			detail := append(status.Message, status.Error...)
-			match := sparkErrorClass.FindSubmatch(detail)
-			if len(match) > 1 {
-				return fmt.Errorf("Spark execution failed (%s)", match[1])
-			}
-			return errors.New("Spark execution failed")
+			return status.failure()
 		}
 		select {
 		case <-ctx.Done():
@@ -334,28 +383,19 @@ func (s *Server) waitOperation(ctx context.Context, p Profile, path string) erro
 	return ctx.Err()
 }
 
-func (s *Server) verifyCatalogBinding(ctx context.Context, p Profile, session string) error {
-	for _, config := range [][2]string{
-		{"spark.sql.catalog.polaris", "org.sparkconsole.ManagedSparkCatalog"},
-		{"spark.sql.catalog.polaris.catalog-impl", "org.sparkconsole.ManagedRESTCatalog"},
-		{"spark.sql.catalog.polaris.console-principal-id", s.cfg.PolarisID},
-		{"spark.sql.catalog.polaris.scope", "PRINCIPAL_ROLE:" + s.cfg.PolarisRole},
-		{"spark.sql.catalog.polaris.uri", s.cfg.Polaris},
-		{"spark.sql.catalog.polaris.warehouse", s.cfg.Warehouse},
-		{"spark.sql.catalog.polaris.cache-enabled", "false"},
-		{"spark.sql.defaultCatalog", "polaris"},
-		{"spark.sql.catalog.polaris.header.Polaris-Realm", s.cfg.Realm},
-		{"spark.sql.variable.substitute", "false"},
-	} {
-		if err := s.verifySetting(ctx, p, session, config[0], config[1]); err != nil {
-			return err
-		}
+func (s *Server) verifyDriver(ctx context.Context, p Profile, path, sessionID string) error {
+	values := []string{
+		"spark-console-driver-v6", sessionID,
+		"org.sparkconsole.ManagedSparkCatalog", "org.sparkconsole.ManagedRESTCatalog",
+		s.cfg.PolarisID, "PRINCIPAL_ROLE:" + s.cfg.PolarisRole, s.cfg.Polaris, s.cfg.Warehouse,
+		"false", s.cfg.catalogName(), s.cfg.Realm, "false", "false", "dynamic", "true",
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.SigningKey))
+	mac.Write([]byte(strings.Join(values, "\n")))
+	if err := s.verifySQLValue(ctx, p, path, "SELECT spark_console_guard_handshake()", base64.StdEncoding.EncodeToString(mac.Sum(nil)), 0); err != nil {
+		return errors.New("Spark Driver Guard v6 handshake failed; verify the Driver JAR, signing key and managed catalog settings")
 	}
 	return nil
-}
-
-func (s *Server) verifySetting(ctx context.Context, p Profile, session, key, expected string) error {
-	return s.verifySQLValue(ctx, p, session, "SET `"+key+"`", expected, 1)
 }
 
 func (s *Server) installTicket(ctx context.Context, p Profile, session, sessionID string, job work, sql, bindings string) error {
@@ -438,13 +478,15 @@ func (s *Server) savePages(ctx context.Context, p Profile, path string, q query)
 	}
 	for !q.Truncated {
 		var batch engineResult
-		if _, err := s.clients.engine(ctx, p, http.MethodGet, path+"/rowset?maxrows=100&fetchorientation=FETCH_NEXT", nil, &batch); err != nil {
+		batchSize := min(200, s.cfg.MaxRows-q.Rows+1)
+		fetchPath := path + "/rowset?maxrows=" + strconv.Itoa(batchSize) + "&fetchorientation=FETCH_NEXT"
+		if _, err := s.clients.engine(ctx, p, http.MethodGet, fetchPath, nil, &batch); err != nil {
 			return q, err
 		}
 		if len(batch.Rows) == 0 {
 			break
 		}
-		if len(batch.Rows) > 100 {
+		if len(batch.Rows) > batchSize {
 			return q, errors.New("invalid Kyuubi fetch batch")
 		}
 		for _, row := range batch.Rows {

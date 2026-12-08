@@ -13,7 +13,10 @@ Spark Control Center 通过认证的 Kyuubi REST 服务和加载 Driver Guard �
 | Helm 配置 | 默认值 | 用途 |
 | --- | --- | --- |
 | `sql.limits.resultTTL` | `1h` | 按语句完成时间计算结果有效期，支持 `30s`、`10m`、`4h`、`1d`。 |
-| `sql.history.retention` | `30d` | 保留执行历史和 SQL 原文。展开历史行可查看原文。 |
+| `sql.catalog.name` | `polaris` | Spark catalog 名称，与专用 Kyuubi 的 `spark.sql.defaultCatalog` 和 `spark.sql.catalog.<名称>` 一致。 |
+| `sql.replicaCount` | `1` | 可滚动更新的 SQL 网关副本数。 |
+| `sql.limits.workers` / `perUserConcurrency` / `metadataConcurrency` | `4` / `3` / `16` | 全局查询、单用户查询、单副本元数据请求的并发上限。 |
+| `sql.history.retention` | `30d` | 保留执行历史、SQL 原文及脱敏后的操作日志。 |
 | `sql.audit.retention` | `90d` | 保留 SQL 操作审计。 |
 
 每天按 24 小时计算。到期后结果页和 CSV 下载立即失效。网关通过对象存储服务在后台删除结果页，失败时重试。请让 SQL 网关和对象存储服务持续运行，直至清理完成。
@@ -23,18 +26,18 @@ Spark Control Center 通过认证的 Kyuubi REST 服务和加载 Driver Guard �
 发布包包含基于 Apache Kyuubi 1.11.1 的 Helm Chart，修复了容器 `args` 的模板。使用[独立部署示例](../../charts/kyuubi/examples/values-spark-console.yaml)，填写镜像、Polaris 和存储地址，在 `kyuubi-scc` 中准备所引用的 Secret。启用后，Chart 会创建 `kyuubi` ServiceAccount 和命名空间级 RBAC。Kyuubi REST 服务应只对控制台 SQL 网关开放。引擎命名空间应独立于普通 SparkApplication 的提交范围。
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.3)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3.jar
+guard_container=$(docker create spark-control-center-sql:1.6.3-dev1)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev1.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.3.jar \
+mc cp ./spark-console-sql-guard-1.6.3-dev1.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 将同一份 JAR 放入 Kyuubi 镜像的 `/opt/kyuubi/jars/`，供 `ConsoleKyuubiAuth` 加载。将 `spark.jars` 改成上传位置对应的 S3A URI。Driver 需要读取此 JAR，并通过 Secret 获得 Polaris 凭证和引擎签名密钥。使用 GCS 时，staging 需要对应的 Hadoop GCS Connector 和 Workload Identity。
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -47,7 +50,7 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
 
 编辑器有选区时，「运行查询」和 `Ctrl+Enter`（macOS 为 `⌘+Enter`）执行选区内容。选区为空时执行全文。Iceberg 的 `files`、`snapshots`、`history` 等元数据表可以通过 `polaris.namespace.table.files` 这样的名称读取，需要基表的 `read` 和 `metadataRead` 权限。
 
-可在 catalog、命名空间、表和视图层级授权。命名空间授权适用于其直接包含的对象，嵌套命名空间单独授权。表和视图授权同时绑定对象名称与身份。同名对象重建后重新授权。查询视图需要具备视图和实际读取对象的权限。
+可在 catalog、命名空间、表和视图层级授权，支持只读分析、数据读写、表运维治理、目录全权管理四种预设。命名空间授权适用于其直接包含的对象，嵌套命名空间单独授权。新增表和视图授权默认按名称匹配，可按需要绑定当前 UUID。已有 UUID 绑定继续生效。对查询涉及的对象，Driver 在每次执行时校验实际身份。查询视图需要具备视图和实际读取对象的权限。
 
 旧的 `write` 授权继续允许追加。覆盖、行更新、行删除、合并、注销和清除底层数据分别授权。使用 `DROP TABLE ... PURGE` 前，需要在 Polaris 启用对应能力，并给服务账号授予所需权限。普通 `DROP TABLE` 注销目录记录并保留底层数据。
 
@@ -57,13 +60,14 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
 
 从 `1.6.0-patch` 升级时，保持 PostgreSQL 与 Polaris 配置一致可沿用授权和已有结果的过期时间。从正式版 `1.6.0` 升级时，需要在管理目录中重新授权。
 
-## 升级到 1.6.2
+## 升级到 1.6.3-dev1
 
-- 同时部署 SQL 网关和新版 Driver Guard JAR，并重启专用 Kyuubi 的 Spark 引擎。网关检查 Driver Guard v5，并签发 v2 执行票据。
+- 同时部署 SQL 网关和 Driver Guard v6，再重启专用 Kyuubi 的 Spark 引擎。网关以一次签名握手验证当前会话、Catalog 和执行配置。
 - `INSERT OVERWRITE` 使用 Spark 动态分区覆盖。对分区表，只替换输入数据涉及的分区。对非分区表，仍可覆盖全表。每次覆盖均需确认。
-- 孤儿文件预览和删除默认关闭。设置 `sql.policy.enableOrphanFiles: true` 可启用。预览和删除分别需要授予对应权限，删除还需确认。
+- `previewOrphanFiles` 允许预览。实际删除需要开启 `sql.policy.enableOrphanFiles`、具备 `deleteOrphanFiles` 权限并确认风险。
 - 网关在脚本排队前检查每条语句的语法和能力范围，实际执行时重新校验表身份和权限。执行错误会中止后续语句，已提交的更改保留。
-- 目录表单会把生成的 SQL 放入编辑器，检查后点击「运行查询」生效。`POST /v1/sql/catalog` 已弃用，本版本仍为已有 API 客户端保留。
+- 目录表单和元数据侧栏可以将 DDL 或运维脚本放入编辑器。查询历史支持关键词、状态、类型、时间筛选和载入编辑器。SQL 管理员可以查看同租户历史，结果数据仍由提交者按当前授权访问。
+- 工作表草稿按用户和租户保存在浏览器中。收藏脚本保存在 PostgreSQL。失败详情可查看当前 Kyuubi 操作的脱敏日志摘录。
 
 ## Iceberg 运维 SQL 与权限
 
@@ -75,7 +79,8 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
 | --- | --- | --- |
 | `SELECT`、`EXPLAIN SELECT`、`DESCRIBE QUERY SELECT` | 输入表或视图 `read` | 视图还校验实际读取对象。`SHOW SYSTEM FUNCTIONS` 仅列系统函数。 |
 | `SHOW CREATE TABLE`、`DESCRIBE TABLE`、`SHOW TBLPROPERTIES` | 对象 `metadataRead` | Iceberg 元数据表还需要基表 `read`。 |
-| `CREATE TABLE`、CTAS、创建视图和命名空间 | 父级 `create`，输入关系 `read` | 指定受管 Iceberg 表。创建时支持格式 v1、v2。 |
+| `CREATE TABLE`、CTAS、创建视图和命名空间 | 父级 `create`，输入关系 `read` | 指定受管 Iceberg 表。创建时支持格式 v1、v2、v3。 |
+| `CREATE OR REPLACE TABLE`、`REPLACE TABLE` | 父级 `create`，已有表 `overwrite` 和 `metadataWrite`，输入关系 `read` | 替换已有表需要确认。Driver 会绑定事务中的表 UUID。 |
 | `INSERT INTO`、`INSERT OVERWRITE` | 表 `write` 或 `overwrite`，输入关系 `read` | 支持 Iceberg 隐藏分区，也可为恒等分区列指定静态值。Spark 会校验实际分区规范。 |
 | `UPDATE`、`DELETE`、`MERGE`、`TRUNCATE TABLE` | 表 `update`、`deleteRows`、`merge`、`deleteRows` | 子查询和 MERGE 源关系需要 `read`。TRUNCATE 清空当前快照，保留表结构和历史。 |
 | 改列、修改表属性、添加／删除／替换分区字段、写入排序、设置／删除标识字段 | 表 `metadataWrite` | 修改快照保留属性还需 `expireSnapshots`。 |
@@ -84,10 +89,10 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
 | `REFRESH TABLE` | 对象 `metadataRead` | 刷新当前引擎的目录对象。 |
 | 重命名表或视图 | 源对象 `metadataWrite`，目标命名空间 `create` | 目标名称必须空闲。 |
 | `DROP TABLE`、`DROP TABLE ... PURGE`、删除视图或空命名空间 | 对象 `delete` 或表 `purge` | PURGE 需要 Polaris 提供对应能力。 |
-| `rewrite_data_files`、`rewrite_position_delete_files` | 表 `rewriteDataFiles` | 可通过字面量 `options` 设置 `rewrite-all` 或 `min-input-files`。 |
-| `CALL polaris.system.rewrite_manifests('db.tbl')` | 表 `rewriteManifests` | 可用命名参数 `spec_id` 指定非负分区规范 ID。 |
-| `CALL polaris.system.expire_snapshots(table => 'db.tbl', stream_results => true)` | 表 `expireSnapshots` | 会物理清理只被过期快照引用的文件。可用 `retain_last` 保留额外快照。 |
-| `remove_orphan_files(table => 'db.tbl', dry_run => true, prefix_listing => true)` | 表 `previewOrphanFiles` | 通过 Iceberg FileIO 预览候选文件。 |
+| `rewrite_data_files`、`rewrite_position_delete_files` | 表 `rewriteDataFiles` | 支持 `where` 和校验过的 `options`，数据文件重写还支持 `strategy` 和 `sort_order`。 |
+| `CALL polaris.system.rewrite_manifests('db.tbl')` | 表 `rewriteManifests` | 支持 `use_caching` 和 `spec_id`。 |
+| `CALL polaris.system.expire_snapshots(table => 'db.tbl')` | 表 `expireSnapshots` | 自动设置 `stream_results => true`，需要风险确认。 |
+| `remove_orphan_files(table => 'db.tbl', dry_run => true)` | 表 `previewOrphanFiles` | 自动设置 `prefix_listing => true`，通过 Iceberg FileIO 预览候选文件。 |
 | `remove_orphan_files(table => 'db.tbl', dry_run => false, prefix_listing => true)` | 表 `deleteOrphanFiles` | 使用 Iceberg 默认安全年龄与受管表自身的位置。 |
 | `VERSION AS OF`、`TIMESTAMP AS OF`、查询 `table.branch_name` | 表 `read` + `snapshotRead` | 接受快照 ID、分支或标签名、字面量时间。 |
 | `ancestors_of` | 表 `snapshotRead` | 查看指定或当前快照的祖先。 |
@@ -101,15 +106,15 @@ helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
 
 提交错误按语法错误（400）、平台限制（422）、缺少授权（403）、需要确认风险（409）和解析器不可用或内部失败（503）区分。解析器能提供行列号时，编辑器会标出出错位置。API 通过 `acknowledgedRisks` 接收 `语句序号:风险类型:资源` 格式的确认值。已确认的风险写入 SQL 审计。错误响应省略 SQL 原文和上游堆栈。
 
-同一脚本内，`SET` 和 `RESET` 支持 `spark.sql.shuffle.partitions`（1–4000）、`spark.sql.adaptive.enabled`、`spark.sql.adaptive.coalescePartitions.enabled` 和 `spark.sql.ansi.enabled`（布尔值）。`SET key` 可以读取允许的设置。参数名区分大小写，设置仅在当次执行的会话内生效。
+同一脚本内可用 `SET` 调整 Shuffle、AQE、时区、ANSI、Iceberg 写入配置和 WAP。平台设置允许重复声明动态分区覆盖，分支写入还需要 `branchWrite`。参数名区分大小写，设置在当前执行会话内生效。
 
 在元数据侧栏打开表，可查看格式、当前快照和可用的记录数。点击「查看快照」后，按时间倒序每页读取 50 条。元数据接口还提供 Schema、分区和排序演进。三个接口均要求 `metadataRead` 并校验表身份。`sql.limits.metadataBytes` 默认将 Polaris 响应限制为 32 MiB，控制台的接口响应上限为 512 KiB。凭据相关属性值会被脱敏。
 
 ### 仍由平台管理的操作
 
 - 关闭隐式 Schema Evolution。普通 MERGE 保持 `merge` 权限。加列先用有 `metadataWrite` 授权的 `ALTER TABLE`，再执行 MERGE。
-- `CREATE OR REPLACE TABLE` 和 `REPLACE TABLE` 保持拒绝。原子替换会同时修改数据和结构，需要重新验证同名对象绑定并独立授权。可按意图使用 `CREATE TABLE IF NOT EXISTS` 或 `INSERT OVERWRITE`。
 - `CREATE TABLE LIKE` 采用经过检查的 `SHOW CREATE TABLE` 输出并修改目标表名。Iceberg V2 表的 `ANALYZE TABLE` 保持关闭，可查询 `.files`、`.partitions` 做运维统计。二者不会写入 Spark 优化器统计。
-- 不带值的动态 `PARTITION (column)`、`REPLACE WHERE`、格式升级、任意 Location、外部 UDF 和非白名单配置保持拒绝。外部数据导入、注册或迁移、共享底层文件的表克隆，以及 CDC 视图由平台单独管理。
+- Spark 3.5 可用 CTE 配合 `ROW_NUMBER()` 和外层 `WHERE` 实现窗口查询过滤。Iceberg 1.10.2 的快照过期过程没有 `dry_run`，清单重写没有 `sort_by`，其 Spark 3.5 适配器无法通过 SQL 保存 Iceberg v3 的列默认值。
+- 格式版本可单调升级，需要 `metadataWrite` 与风险确认。表路径、凭证属性、外部 UDF 和平台配置由运维管理员管理。外部数据导入、注册或迁移、共享底层文件的表克隆，以及 CDC 视图使用独立流程。
 
 上游参考 [Iceberg 1.10.2 DDL](https://iceberg.apache.org/docs/1.10.2/spark-ddl/)、[Spark 写入](https://iceberg.apache.org/docs/1.10.2/spark-writes/)、[Spark 运维过程](https://iceberg.apache.org/docs/1.10.2/spark-procedures/)和 [Polaris 1.6.0](https://polaris.apache.org/releases/1.6.0/)。

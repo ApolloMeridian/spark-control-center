@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -12,6 +14,38 @@ type testTransport func(*http.Request) (*http.Response, error)
 
 func (transport testTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return transport(r)
+}
+
+func TestPolarisCredentialsAndPrefixAreRefreshedOnceForConcurrentRequests(t *testing.T) {
+	var tokens, configs atomic.Int32
+	transport := testTransport(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch r.URL.Path {
+		case "/v1/oauth/tokens":
+			tokens.Add(1)
+			body = `{"access_token":"fixture","expires_in":3600}`
+		case "/v1/config":
+			configs.Add(1)
+			body = `{"overrides":{"prefix":"fixture_catalog"}}`
+		default:
+			t.Errorf("unexpected catalog request %s", r.URL.RequestURI())
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	client := clients{http: &http.Client{Transport: transport}, cfg: Config{Polaris: "http://polaris.test"}}
+	var requests sync.WaitGroup
+	for range 8 {
+		requests.Go(func() {
+			catalog, err := client.catalog(t.Context())
+			if err != nil || catalog.prefix != "fixture_catalog" {
+				t.Errorf("unexpected catalog prefix %q: %v", catalog.prefix, err)
+			}
+		})
+	}
+	requests.Wait()
+	if tokens.Load() != 1 || configs.Load() != 1 {
+		t.Fatalf("made %d token and %d config requests", tokens.Load(), configs.Load())
+	}
 }
 
 func TestKyuubiAuthCheckDistinguishesEndpointAndAuthenticationErrors(t *testing.T) {

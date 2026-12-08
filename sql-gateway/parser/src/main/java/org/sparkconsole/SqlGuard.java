@@ -1,12 +1,15 @@
 package org.sparkconsole;
 
 import com.sun.net.httpserver.HttpServer;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.ZoneId;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -22,12 +25,15 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedTableValuedFunction;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedView;
 import org.apache.spark.sql.catalyst.analysis.RelationTimeTravel;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedInlineTable;
+import org.apache.spark.sql.catalyst.analysis.UnresolvedHaving;
+import org.apache.spark.sql.catalyst.analysis.UnresolvedTVFAliases;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedSubqueryColumnAliases;
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry;
 import org.apache.spark.sql.catalyst.FunctionIdentifier;
 import org.apache.spark.sql.catalyst.expressions.Expression;
 import org.apache.spark.sql.catalyst.expressions.Literal;
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression;
+import org.apache.spark.sql.catalyst.expressions.Subtract;
 import org.apache.spark.sql.catalyst.parser.ParseException;
 import org.apache.spark.sql.catalyst.parser.extensions.IcebergSparkSqlExtensionsParser;
 import org.apache.spark.sql.catalyst.plans.logical.*;
@@ -38,6 +44,7 @@ import org.apache.spark.sql.execution.command.CreateTableLikeCommand;
 import org.apache.spark.sql.execution.command.DescribeQueryCommand;
 import org.apache.spark.sql.execution.command.ResetCommand;
 import org.apache.spark.sql.execution.command.SetCommand;
+import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.unsafe.types.UTF8String;
@@ -46,13 +53,19 @@ import scala.collection.Seq;
 import scala.collection.Iterator;
 
 public final class SqlGuard {
+    private final String catalog;
     private final String namespace;
     private final Set<String> tempViews;
     private final Set<String> historyTables = new TreeSet<>();
     private final Set<String> auditReferences = new TreeSet<>();
     private String operation = "";
+    private String rewritten = "";
 
-    private SqlGuard(String namespace, Set<String> tempViews) {
+    private SqlGuard(String catalog, String namespace, Set<String> tempViews) {
+        if (!catalog.matches("[a-z_][a-z0-9_]{0,127}") || Set.of("global_temp", "spark_catalog", "system").contains(catalog)) {
+            throw new UnsupportedOperationException("Invalid managed catalog");
+        }
+        this.catalog = catalog;
         this.namespace = namespace;
         this.tempViews = tempViews;
     }
@@ -62,21 +75,20 @@ public final class SqlGuard {
             UnresolvedRelation.class, UnresolvedWith.class, OneRowRelation.class, Window.class,
             RepartitionByExpression.class, Repartition.class, Offset.class, UnresolvedInlineTable.class,
             Generate.class, UnresolvedTableValuedFunction.class, Sample.class, UnresolvedHint.class, Pivot.class,
-            Unpivot.class, WithWindowDefinition.class, UnresolvedSubqueryColumnAliases.class, Tail.class);
+            Unpivot.class, WithWindowDefinition.class, UnresolvedSubqueryColumnAliases.class, Tail.class,
+            UnresolvedHaving.class, Expand.class, LateralJoin.class, UnresolvedTVFAliases.class, Deduplicate.class);
     private static final Set<String> UNSAFE_FUNCTIONS = Set.of("reflect", "reflect2", "java_method",
             "raise_error", "assert_true", "input_file_name", "input_file_block_start", "input_file_block_length");
     private static final Set<String> TABLE_FUNCTIONS = Set.of("range", "explode", "explode_outer",
             "inline", "inline_outer", "posexplode", "posexplode_outer", "stack", "json_tuple");
-    private static final Set<String> TABLE_PROPERTIES = Set.of("format-version", "comment",
-            "write.format.default", "write.parquet.compression-codec", "write.orc.compression-codec",
-            "write.avro.compression-codec", "write.distribution-mode", "write.target-file-size-bytes",
-            "write.delete.mode", "write.update.mode", "write.merge.mode", "write.delete.isolation-level",
-            "write.update.isolation-level", "write.merge.isolation-level");
-    private static final Set<String> PERFORMANCE_PROPERTIES = Set.of(
-            "write.parquet.row-group-size-bytes", "write.parquet.page-size-bytes",
-            "write.parquet.dict-size-bytes", "write.metadata.metrics.default",
-            "commit.retry.num-retries", "commit.retry.min-wait-ms", "commit.retry.max-wait-ms",
-            "commit.retry.total-timeout-ms");
+    private static final Set<String> TABLE_PROPERTIES = Set.of("comment", "write.format.default",
+            "write.distribution-mode", "write.target-file-size-bytes", "write.wap.enabled",
+            "write.object-storage.enabled", "gc.enabled");
+    private static final List<String> TABLE_PROPERTY_PREFIXES = List.of(
+            "write.parquet.", "write.orc.", "write.avro.", "write.delete.", "write.update.",
+            "write.merge.", "write.metadata.", "write.spark.", "read.", "commit.", "compatibility.", "metrics.");
+    private static final Set<String> ICEBERG_FUNCTIONS = Set.of(
+            "bucket", "truncate", "years", "months", "days", "hours", "year", "month", "day", "hour");
     private static final Set<String> RETENTION_PROPERTIES = Set.of(
             "history.expire.max-snapshot-age-ms", "history.expire.min-snapshots-to-keep",
             "history.expire.max-ref-age-ms");
@@ -95,9 +107,13 @@ public final class SqlGuard {
     private void expression(Expression expression, Set<String> ctes, Set<String> tables) {
         if (expression instanceof UnresolvedFunction) {
             UnresolvedFunction function = (UnresolvedFunction) expression;
-            String name = function.nameParts().head().toLowerCase(Locale.ROOT);
-            if (function.nameParts().size() != 1 || UNSAFE_FUNCTIONS.contains(name) ||
-                    !FunctionRegistry.builtin().functionExists(new FunctionIdentifier(name))) {
+            var parts = function.nameParts();
+            String name = parts.last().toLowerCase(Locale.ROOT);
+            boolean builtin = parts.size() == 1 && FunctionRegistry.builtin().functionExists(new FunctionIdentifier(name));
+            boolean iceberg = ICEBERG_FUNCTIONS.contains(name) && (
+                    parts.size() == 2 && parts.apply(0).equalsIgnoreCase("system") ||
+                    parts.size() == 3 && parts.apply(0).equalsIgnoreCase(catalog) && parts.apply(1).equalsIgnoreCase("system"));
+            if (UNSAFE_FUNCTIONS.contains(name) || !(builtin || iceberg)) {
                 throw new UnsupportedOperationException("Unsupported function");
             }
         }
@@ -190,9 +206,9 @@ public final class SqlGuard {
         if (parts.nonEmpty() && (parts.head().equalsIgnoreCase("spark_catalog") || parts.head().equalsIgnoreCase("global_temp"))) {
             throw new UnsupportedOperationException("Only the managed Polaris catalog is available");
         }
-        StringBuilder name = new StringBuilder(!isNamespace && parts.size() == 1 && !namespace.isEmpty() ? namespace : "polaris");
+        StringBuilder name = new StringBuilder(!isNamespace && parts.size() == 1 && !namespace.isEmpty() ? namespace : catalog);
         var values = parts.iterator();
-        if (values.hasNext() && parts.head().equals("polaris")) values.next();
+        if (values.hasNext() && parts.head().equalsIgnoreCase(catalog)) values.next();
         while (values.hasNext()) name.append('.').append(identifier(values.next()));
         if (!isNamespace) {
             String[] segments = name.toString().split("\\.");
@@ -254,14 +270,55 @@ public final class SqlGuard {
 
     private String namespace(LogicalPlan plan) {
         if (plan instanceof UnresolvedNamespace) return resource(((UnresolvedNamespace)plan).multipartIdentifier(), true);
-        if (plan.getClass().getSimpleName().equals("CurrentNamespace")) return namespace.isEmpty() ? "polaris" : namespace;
+        if (plan.getClass().getSimpleName().equals("CurrentNamespace")) return namespace.isEmpty() ? catalog : namespace;
         throw new UnsupportedOperationException("Unsupported catalog namespace");
     }
 
     private static void properties(scala.collection.Iterator<String> keys, Set<String> allowed) {
         while (keys.hasNext()) {
-            if (!allowed.contains(keys.next())) throw new UnsupportedOperationException("Property is managed by the platform");
+            var key = keys.next();
+            if (!allowed.contains(key)) throw propertyDenied(key);
         }
+    }
+
+    private static UnsupportedOperationException propertyDenied(String key) {
+        return new UnsupportedOperationException("Property '" + safeLabel(key) + "' is managed by the platform");
+    }
+
+    private static String safeLabel(String key) {
+        return key.matches("[A-Za-z0-9_.-]{1,160}") ? key : "(invalid name)";
+    }
+
+    static boolean tablePropertiesAreRetentionManaged(Iterator<String> keys,
+            scala.collection.immutable.Map<String, String> settings, boolean creating) {
+        boolean retention = false;
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!key.equals(key.toLowerCase(Locale.ROOT)) || key.matches(".*(?:secret|password|token|credential|access[-_.]?key|private[-_.]?key).*")
+                    || Set.of("write.data.path", "write.metadata.path", "write.folder-storage.location",
+                            "write.location-provider.impl", "read.custom-location-provider.impl").contains(key)
+                    || key.endsWith(".impl") || key.endsWith(".path") || key.endsWith(".location")) {
+                throw propertyDenied(key);
+            }
+            String value = settings == null ? null : settings.apply(key);
+            if (key.equals("format-version")) {
+                if (value == null || !(creating ? Set.of("1", "2", "3") : Set.of("2", "3")).contains(value)) {
+                    throw new UnsupportedOperationException("Property 'format-version' requires a supported non-decreasing version");
+                }
+            } else if (RETENTION_PROPERTIES.contains(key)) {
+                retention = true;
+                if (value != null) {
+                    try {
+                        if (Long.parseLong(value) < (key.endsWith("-ms") ? 0 : 1)) throw new NumberFormatException();
+                    } catch (NumberFormatException failure) {
+                        throw new UnsupportedOperationException("Invalid retention value for '" + key + "'");
+                    }
+                }
+            } else if (!TABLE_PROPERTIES.contains(key) && TABLE_PROPERTY_PREFIXES.stream().noneMatch(key::startsWith)) {
+                throw propertyDenied(key);
+            }
+        }
+        return retention;
     }
 
     private static void tableSpec(TableSpecBase specification) {
@@ -272,52 +329,25 @@ public final class SqlGuard {
                 ((UnresolvedTableSpec)specification).optionExpression().options().nonEmpty()) {
             throw new UnsupportedOperationException("Use a managed Iceberg table");
         }
-        var keys = specification.properties().keysIterator();
-        while (keys.hasNext()) {
-            var key = keys.next();
-            var value = specification.properties().apply(key);
-            if (key.equals("format-version") ? !Set.of("1", "2").contains(value) : !TABLE_PROPERTIES.contains(key)) {
-                throw new UnsupportedOperationException("Property is managed by the platform");
-            }
-        }
+        tablePropertiesAreRetentionManaged(specification.properties().keysIterator(), specification.properties(), true);
     }
 
     private static void validateSchema(StructType schema) {
         for (var field : schema.fields()) {
             if (field.metadata().contains("CURRENT_DEFAULT") || field.metadata().contains("EXISTS_DEFAULT")) {
-                throw new UnsupportedOperationException("Column defaults are managed by the platform");
+                throw unsupportedColumnDefault();
             }
         }
     }
 
-    private static boolean tablePropertiesAreRetentionManaged(Iterator<String> keys,
-            scala.collection.immutable.Map<String, String> settings) {
-        boolean retention = false;
-        while (keys.hasNext()) {
-            String key = keys.next();
-            if ((!TABLE_PROPERTIES.contains(key) || key.equals("format-version")) &&
-                    !PERFORMANCE_PROPERTIES.contains(key) && !RETENTION_PROPERTIES.contains(key)) {
-                throw new UnsupportedOperationException("Property is managed by the platform");
-            }
-            if (RETENTION_PROPERTIES.contains(key)) {
-                retention = true;
-                if (settings != null) {
-                    try {
-                        long value = Long.parseLong(settings.apply(key));
-                        long minimum = key.endsWith("-ms") ? 86_400_000L : 1;
-                        if (value < minimum) throw new NumberFormatException();
-                    } catch (NumberFormatException failure) {
-                        throw new UnsupportedOperationException("Retention requires at least one day or one snapshot");
-                    }
-                }
-            }
-        }
-        return retention;
+    private static UnsupportedOperationException unsupportedColumnDefault() {
+        return new UnsupportedOperationException("The Iceberg 1.10.2 Spark 3.5 catalog cannot persist column DEFAULT values");
     }
 
-    private static boolean hasColumnDefault(QualifiedColType column) throws ReflectiveOperationException {
+    private static void validateColumnDefault(QualifiedColType column) throws Exception {
         // Scala's named accessor is a Java keyword. Inspect the expression without evaluating it.
-        return ((scala.Option<?>)QualifiedColType.class.getMethod("default").invoke(column)).nonEmpty();
+        var value = (scala.Option<?>)QualifiedColType.class.getMethod("default").invoke(column);
+        if (value.isDefined()) throw unsupportedColumnDefault();
     }
 
     private static Seq<String> extensionTable(LogicalPlan plan) {
@@ -332,15 +362,14 @@ public final class SqlGuard {
 
     private String maintenance(CallStatement call) throws Exception {
         var name = call.name();
-        if (name.size() != 3 || !name.apply(0).equalsIgnoreCase("polaris") || !name.apply(1).equalsIgnoreCase("system")) {
+        if (name.size() != 3 || !name.apply(0).equalsIgnoreCase(catalog) || !name.apply(1).equalsIgnoreCase("system")) {
             throw new UnsupportedOperationException("Use a managed Polaris system procedure");
         }
         operation = name.apply(2).toLowerCase(Locale.ROOT);
         var positional = maintenanceParameters(operation);
-        var values = new HashMap<String, Literal>();
+        var values = new LinkedHashMap<String, Expression>();
         var args = call.args().iterator();
         boolean named = call.args().nonEmpty() && call.args().head() instanceof NamedArgument;
-        boolean rewriteOptionsSeen = false;
         int index = 0;
         while (args.hasNext()) {
             var arg = args.next();
@@ -350,32 +379,43 @@ public final class SqlGuard {
             }
             var key = named ? ((NamedArgument)arg).name().toLowerCase(Locale.ROOT) : positional.get(index++);
             var expression = named ? ((NamedArgument)arg).expr() : ((PositionalArgument)arg).expr();
-            if (key.equals("options") && (operation.equals("rewrite_data_files") || operation.equals("rewrite_position_delete_files"))) {
-                if (rewriteOptionsSeen) throw invalidMaintenanceArguments();
-                inspectRewriteOptions(expression);
-                rewriteOptionsSeen = true;
-                continue;
+            if (!positional.contains(key)) {
+                throw new UnsupportedOperationException("Unsupported argument '" + safeLabel(key) + "' for " + catalog + ".system." +
+                        operation + " (allowed: " + String.join(", ", positional) + ")");
             }
-            if (!(expression instanceof Literal) || ((Literal)expression).value() == null ||
-                    values.putIfAbsent(key, (Literal)expression) != null) {
-                throw new UnsupportedOperationException("Maintenance arguments must be unique and literal");
-            }
+            if (values.putIfAbsent(key, expression) != null) throw argumentValue(key);
         }
-        var table = values.remove("table");
-        if (table == null || !(table.value() instanceof UTF8String)) throw invalidMaintenanceArguments();
-        var action = maintenanceAction(operation, values);
+        var table = stringLiteral(values.get("table"));
+        String action = maintenanceAction(operation, values);
+        var defaults = new ArrayList<String>();
+        if (operation.equals("expire_snapshots") && !values.containsKey("stream_results")) {
+            defaults.add("stream_results");
+            auditReference("safetyDefault", "stream_results");
+        }
+        if (operation.equals("remove_orphan_files")) {
+            if (!values.containsKey("prefix_listing")) defaults.add("prefix_listing");
+            if (!values.containsKey("dry_run")) defaults.add("dry_run");
+            for (String key : defaults) auditReference("safetyDefault", key);
+        }
+        if (!defaults.isEmpty()) {
+            var arguments = new ArrayList<String>();
+            values.forEach((key, value) -> arguments.add(key + " => " + value.sql()));
+            defaults.forEach(key -> arguments.add(key + " => true"));
+            rewritten = "CALL " + catalog + ".system." + operation + "(" + String.join(", ", arguments) + ")";
+        }
         for (String key : List.of("branch", "to", "ref", "snapshot_id", "timestamp", "older_than", "wap_id")) {
-            if (values.containsKey(key)) auditReference(key, values.get(key).value());
+            if (values.get(key) instanceof Literal) auditReference(key, ((Literal)values.get(key)).value());
         }
-        var parts = new SparkSqlParser().parseMultipartIdentifier(table.value().toString());
+        var parts = new SparkSqlParser().parseMultipartIdentifier(table);
         if (parts.size() < 2) throw new UnsupportedOperationException("Qualify the maintenance table with its namespace");
         return access("table", action, resource(parts, false));
     }
 
-    static String procedureBinding(CallStatement call) throws Exception {
-        var guard = new SqlGuard("", Set.of());
+    static String procedureBinding(CallStatement call, String catalog) throws Exception {
+        var guard = new SqlGuard(catalog, "", Set.of());
         String target = guard.maintenance(call);
-        return guard.operation + "@" + target.substring(target.lastIndexOf('\t') + "\tpolaris.".length());
+        if (!guard.rewritten.isEmpty()) throw new UnsupportedOperationException("Missing required maintenance safety arguments");
+        return guard.operation + "@" + target.substring(target.lastIndexOf('\t') + catalog.length() + 2);
     }
 
     static String sessionSetting(LogicalPlan plan) {
@@ -383,28 +423,91 @@ public final class SqlGuard {
         String value = null;
         if (plan instanceof SetCommand) {
             var setting = ((SetCommand)plan).kv();
-            if (setting.isEmpty()) throw unsupportedSetting();
+            if (setting.isEmpty()) throw unsupportedSetting("");
             key = setting.get()._1();
             value = setting.get()._2().getOrElse(() -> null);
         } else if (plan instanceof ResetCommand) {
             key = ((ResetCommand)plan).config().getOrElse(() -> "");
         } else {
-            throw unsupportedSetting();
+            throw unsupportedSetting("");
         }
+        String lower = value == null ? "" : value.toLowerCase(Locale.ROOT);
+        boolean readOrReset = value == null;
         boolean valid;
         switch (key) {
+            case "spark.sql.sources.partitionOverwriteMode":
+            case "spark.sql.iceberg.merge-schema":
+            case "spark.sql.variable.substitute":
+                valid = readOrReset ? plan instanceof SetCommand : lower.equals(key.endsWith("Mode") ? "dynamic" : "false");
+                break;
             case "spark.sql.shuffle.partitions":
-                valid = value == null || (value.matches("[1-9][0-9]{0,3}") && Integer.parseInt(value) <= 4000);
+                valid = readOrReset || integerBetween(value, 1, 4000);
+                break;
+            case "spark.sql.adaptive.coalescePartitions.minPartitionSize":
+            case "spark.sql.adaptive.advisoryPartitionSizeInBytes":
+            case "spark.sql.files.maxPartitionBytes":
+            case "spark.sql.files.openCostInBytes":
+                valid = readOrReset || integerBetween(value, 1, 1L << 30);
+                break;
+            case "spark.sql.autoBroadcastJoinThreshold":
+                valid = readOrReset || lower.equals("-1") || integerBetween(value, 0, 256L << 20);
+                break;
+            case "spark.sql.broadcastTimeout":
+                valid = readOrReset || integerBetween(value, 0, 1800);
                 break;
             case "spark.sql.adaptive.enabled":
             case "spark.sql.adaptive.coalescePartitions.enabled":
+            case "spark.sql.adaptive.skewJoin.enabled":
             case "spark.sql.ansi.enabled":
-                valid = value == null || Set.of("true", "false").contains(value);
+            case "spark.sql.caseSensitive":
+            case "spark.sql.iceberg.check-ordering":
+            case "spark.sql.iceberg.handle-timestamp-without-timezone":
+            case "spark.sql.iceberg.planning.preserve-data-grouping":
+                valid = readOrReset || Set.of("true", "false").contains(lower);
                 break;
-            default: throw unsupportedSetting();
+            case "spark.sql.session.timeZone":
+                valid = readOrReset || isTimeZone(value);
+                break;
+            case "spark.sql.legacy.timeParserPolicy":
+            case "spark.sql.parquet.int96RebaseModeInRead":
+            case "spark.sql.parquet.datetimeRebaseModeInRead":
+                valid = readOrReset || Set.of("exception", "corrected", "legacy").contains(lower);
+                break;
+            case "spark.sql.iceberg.distribution-mode":
+                valid = readOrReset || Set.of("none", "hash", "range").contains(lower);
+                break;
+            case "spark.sql.iceberg.compression-codec":
+                valid = readOrReset || Set.of("none", "uncompressed", "snappy", "gzip", "zstd", "lz4", "lz4_raw", "brotli").contains(lower);
+                break;
+            case "spark.sql.iceberg.compression-level":
+                valid = readOrReset || integerBetween(value, 0, 22);
+                break;
+            case "spark.wap.id":
+            case "spark.wap.branch":
+                valid = readOrReset || validReference(value);
+                break;
+            default: throw unsupportedSetting(key);
         }
-        if (!valid) throw unsupportedSetting();
+        if (!valid) throw unsupportedSetting(key);
         return key;
+    }
+
+    private static boolean integerBetween(String value, long min, long max) {
+        try {
+            long parsed = Long.parseLong(value);
+            return parsed >= min && parsed <= max;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isTimeZone(String value) {
+        try {
+            ZoneId.of(value);
+            return true;
+        } catch (java.time.DateTimeException invalid) {
+            return false;
+        }
     }
 
     static void checkInsert(InsertIntoStatement insert) {
@@ -417,25 +520,49 @@ public final class SqlGuard {
         }
     }
 
-    private static UnsupportedOperationException unsupportedSetting() {
-        return new UnsupportedOperationException("This Spark SQL session setting or value is managed by the platform");
+    private static UnsupportedOperationException unsupportedSetting(String key) {
+        return new UnsupportedOperationException("Session setting '" + safeLabel(key) + "' or its value is managed by the platform");
     }
 
     private void inspectRewriteOptions(Expression expression) {
         if (!(expression instanceof UnresolvedFunction)) throw invalidMaintenanceArguments();
         var map = (UnresolvedFunction)expression;
         if (map.nameParts().size() != 1 || !map.nameParts().head().equalsIgnoreCase("map") ||
-                map.arguments().size() % 2 != 0 || map.arguments().size() > 4) throw invalidMaintenanceArguments();
+                map.arguments().size() % 2 != 0 || map.arguments().size() > 48) throw argumentValue("options");
         var fields = map.arguments().iterator();
         var seen = new HashSet<String>();
         while (fields.hasNext()) {
             var key = stringLiteral(fields.next());
             var value = stringLiteral(fields.next());
-            if (!seen.add(key) ||
-                    !(key.equals("rewrite-all") && Set.of("true", "false").contains(value) ||
-                            key.equals("min-input-files") && value.matches("[1-9][0-9]{0,8}"))) {
-                throw invalidMaintenanceArguments();
+            boolean valid;
+            switch (key) {
+                case "rewrite-all": case "partial-progress.enabled": case "remove-dangling-deletes":
+                case "use-starting-sequence-number":
+                    valid = Set.of("true", "false").contains(value);
+                    break;
+                case "max-concurrent-file-group-rewrites":
+                    valid = integerBetween(value, 1, 32);
+                    break;
+                case "target-file-size-bytes": case "min-file-size-bytes":
+                case "max-file-size-bytes": case "max-file-group-size-bytes":
+                    valid = integerBetween(value, 1, 1L << 40);
+                    break;
+                case "min-input-files": case "partial-progress.max-commits": case "max-files-to-rewrite":
+                    valid = integerBetween(value, 1, 1_000_000);
+                    break;
+                case "partial-progress.max-failed-commits": case "delete-file-threshold": case "output-spec-id":
+                    valid = integerBetween(value, 0, 1_000_000);
+                    break;
+                case "delete-ratio-threshold":
+                    valid = value.matches("(?:0(?:\\.[0-9]{1,8})?|1(?:\\.0{1,8})?)");
+                    break;
+                case "rewrite-job-order":
+                    valid = Set.of("none", "bytes-asc", "bytes-desc", "files-asc", "files-desc").contains(value);
+                    break;
+                default:
+                    throw new UnsupportedOperationException("Unsupported rewrite option '" + safeLabel(key) + "'");
             }
+            if (!seen.add(key) || !valid) throw argumentValue(key);
             auditReference(key.replace('-', '_'), value);
         }
     }
@@ -449,61 +576,112 @@ public final class SqlGuard {
 
     private static List<String> maintenanceParameters(String name) {
         switch (name) {
-            case "rewrite_data_files":
-            case "rewrite_position_delete_files":
-            case "rewrite_manifests":
-            case "expire_snapshots":
-            case "remove_orphan_files": return List.of("table");
+            case "rewrite_data_files": return List.of("table", "strategy", "sort_order", "options", "where");
+            case "rewrite_position_delete_files": return List.of("table", "options", "where");
+            case "rewrite_manifests": return List.of("table", "use_caching", "spec_id");
+            case "expire_snapshots": return List.of("table", "older_than", "retain_last", "max_concurrent_deletes",
+                    "stream_results", "snapshot_ids", "clean_expired_metadata");
+            case "remove_orphan_files": return List.of("table", "older_than", "location", "dry_run",
+                    "max_concurrent_deletes", "file_list_view", "equal_schemes", "equal_authorities",
+                    "prefix_mismatch_mode", "prefix_listing");
             case "fast_forward": return List.of("table", "branch", "to");
             case "rollback_to_snapshot":
             case "cherrypick_snapshot":
-            case "set_current_snapshot":
             case "ancestors_of": return List.of("table", "snapshot_id");
+            case "set_current_snapshot": return List.of("table", "snapshot_id", "ref");
             case "rollback_to_timestamp": return List.of("table", "timestamp");
             case "publish_changes": return List.of("table", "wap_id");
             default: throw new UnsupportedOperationException("Unsupported Iceberg maintenance procedure");
         }
     }
 
-    private static String maintenanceAction(String name, Map<String, Literal> values) {
+    private String maintenanceAction(String name, Map<String, Expression> values) throws Exception {
+        if (values.containsKey("location") || values.containsKey("file_list_view")) {
+            throw new UnsupportedOperationException("Argument '" +
+                    (values.containsKey("location") ? "location" : "file_list_view") + "' is managed by the platform");
+        }
+        for (var entry : values.entrySet()) {
+            var key = entry.getKey();
+            var value = entry.getValue();
+            boolean valid;
+            switch (key) {
+                case "table":
+                    valid = value instanceof Literal && ((Literal)value).value() instanceof UTF8String;
+                    break;
+                case "options":
+                    inspectRewriteOptions(value);
+                    continue;
+                case "where":
+                    var filter = new SparkSqlParser().parseExpression(stringLiteral(value));
+                    validateFilter(filter);
+                    continue;
+                case "strategy":
+                    valid = Set.of("binpack", "sort").contains(stringLiteral(value));
+                    break;
+                case "sort_order":
+                    valid = stringLiteral(value).matches("[A-Za-z0-9_.,() `-]{1,512}");
+                    break;
+                case "use_caching": case "clean_expired_metadata": case "dry_run":
+                    valid = value instanceof Literal && ((Literal)value).value() instanceof Boolean;
+                    break;
+                case "prefix_listing": case "stream_results":
+                    valid = literalBoolean(value, true);
+                    break;
+                case "spec_id": case "retain_last": case "max_concurrent_deletes":
+                    valid = boundedInteger(value, key.equals("spec_id") ? 0 : 1,
+                            key.equals("max_concurrent_deletes") ? 32 : Integer.MAX_VALUE);
+                    break;
+                case "older_than": case "timestamp":
+                    valid = timestamp(value) || (name.equals("expire_snapshots") && isRelativeTimestamp(value));
+                    break;
+                case "snapshot_ids":
+                    valid = literalCollection(value, "array", SqlGuard::snapshotId, 64);
+                    break;
+                case "equal_schemes": case "equal_authorities":
+                    valid = literalCollection(value, "map", SqlGuard::safeFileEquivalence, 32);
+                    break;
+                case "prefix_mismatch_mode":
+                    valid = Set.of("ERROR", "IGNORE").contains(stringLiteral(value));
+                    break;
+                case "branch": case "to": case "ref": case "wap_id":
+                    valid = reference(value);
+                    break;
+                case "snapshot_id":
+                    valid = snapshotId(value);
+                    break;
+                default: throw argumentValue(key);
+            }
+            if (!valid) throw argumentValue(key);
+        }
         switch (name) {
-            case "rewrite_data_files":
-            case "rewrite_position_delete_files":
-                if (values.isEmpty()) return "rewriteDataFiles";
-                break;
-            case "rewrite_manifests":
-                if (values.isEmpty() || (values.size() == 1 && boundedInteger(values.get("spec_id"), 0))) return "rewriteManifests";
-                break;
-            case "expire_snapshots":
-                if (Set.of("retain_last", "older_than", "stream_results").containsAll(values.keySet()) &&
-                        literalBoolean(values.get("stream_results"), true) &&
-                        (!values.containsKey("retain_last") || boundedInteger(values.get("retain_last"), 1)) &&
-                        (!values.containsKey("older_than") || timestamp(values.get("older_than")))) return "expireSnapshots";
-                break;
+            case "rewrite_data_files": case "rewrite_position_delete_files": return "rewriteDataFiles";
+            case "rewrite_manifests": return "rewriteManifests";
+            case "expire_snapshots": return "expireSnapshots";
             case "remove_orphan_files":
-                if (values.size() == 2 && literalBoolean(values.get("prefix_listing"), true)) {
-                    if (literalBoolean(values.get("dry_run"), true)) return "previewOrphanFiles";
-                    if (literalBoolean(values.get("dry_run"), false)) return "deleteOrphanFiles";
+                if (!literalBoolean(values.get("dry_run"), false)) return "previewOrphanFiles";
+                if (values.get("older_than") instanceof Literal) {
+                    var cutoff = (Long)((Literal)values.get("older_than")).value();
+                    if (cutoff > (System.currentTimeMillis() - 3 * 24 * 60 * 60 * 1000L) * 1000L) {
+                        throw new UnsupportedOperationException("Orphan deletion requires an older_than cutoff at least 3 days old");
+                    }
                 }
-                break;
+                return "deleteOrphanFiles";
             case "fast_forward":
-                if (values.size() == 2 && reference(values.get("branch")) && reference(values.get("to"))) return "snapshotManage";
+                if (values.containsKey("branch") && values.containsKey("to")) return "snapshotManage";
                 break;
             case "rollback_to_snapshot":
             case "cherrypick_snapshot":
-                if (values.size() == 1 && snapshotId(values.get("snapshot_id"))) return "snapshotManage";
+                if (values.containsKey("snapshot_id")) return "snapshotManage";
                 break;
             case "set_current_snapshot":
-                if (values.size() == 1 && (snapshotId(values.get("snapshot_id")) || reference(values.get("ref")))) return "snapshotManage";
+                if (values.containsKey("snapshot_id") != values.containsKey("ref")) return "snapshotManage";
                 break;
-            case "ancestors_of":
-                if (values.isEmpty() || (values.size() == 1 && snapshotId(values.get("snapshot_id")))) return "snapshotRead";
-                break;
+            case "ancestors_of": return "snapshotRead";
             case "rollback_to_timestamp":
-                if (values.size() == 1 && timestamp(values.get("timestamp"))) return "snapshotManage";
+                if (values.containsKey("timestamp")) return "snapshotManage";
                 break;
             case "publish_changes":
-                if (values.size() == 1 && reference(values.get("wap_id"))) return "snapshotManage";
+                if (values.containsKey("wap_id")) return "snapshotManage";
                 break;
             default:
                 break;
@@ -515,25 +693,74 @@ public final class SqlGuard {
         return new UnsupportedOperationException("Unsupported maintenance arguments");
     }
 
-    private static boolean reference(Literal literal) {
-        return literal != null && literal.value() instanceof UTF8String && validReference(literal.value().toString());
+    private static UnsupportedOperationException argumentValue(String key) {
+        return new UnsupportedOperationException("Unsupported value for maintenance argument '" + safeLabel(key) + "'");
     }
 
-    private static boolean snapshotId(Literal literal) {
-        return literal != null && (literal.value() instanceof Integer || literal.value() instanceof Long) &&
-                ((Number)literal.value()).longValue() > 0;
+    private void validateFilter(Expression filter) {
+        if (filter instanceof SubqueryExpression) throw argumentValue("where");
+        expression(filter, Set.of(), new HashSet<>());
+        var children = filter.children().iterator();
+        while (children.hasNext()) {
+            if (hasSubquery(children.next())) throw argumentValue("where");
+        }
     }
 
-    private static boolean timestamp(Literal literal) {
-        return literal != null && literal.dataType().equals(DataTypes.TimestampType);
+    private static boolean hasSubquery(Expression expression) {
+        if (expression instanceof SubqueryExpression) return true;
+        var children = expression.children().iterator();
+        while (children.hasNext()) if (hasSubquery(children.next())) return true;
+        return false;
     }
 
-    private static boolean literalBoolean(Literal literal, boolean value) {
-        return literal != null && Boolean.valueOf(value).equals(literal.value());
+    private static boolean literalCollection(Expression value, String type,
+            java.util.function.Predicate<Expression> valid, int limit) {
+        if (!(value instanceof UnresolvedFunction)) return false;
+        var function = (UnresolvedFunction)value;
+        if (function.nameParts().size() != 1 || !function.nameParts().head().equalsIgnoreCase(type)
+                || function.arguments().isEmpty() || function.arguments().size() > limit
+                || type.equals("map") && function.arguments().size() % 2 != 0) return false;
+        var args = function.arguments().iterator();
+        while (args.hasNext()) if (!valid.test(args.next())) return false;
+        return true;
     }
 
-    private static boolean boundedInteger(Literal literal, int min) {
-        return literal != null && literal.value() instanceof Integer && (Integer)literal.value() >= min;
+    private static boolean safeFileEquivalence(Expression value) {
+        return value instanceof Literal && ((Literal)value).value() instanceof UTF8String &&
+                ((Literal)value).value().toString().matches("[A-Za-z0-9_.,-]{1,256}");
+    }
+
+    private static boolean reference(Expression value) {
+        return value instanceof Literal && ((Literal)value).value() instanceof UTF8String &&
+                validReference(((Literal)value).value().toString());
+    }
+
+    private static boolean snapshotId(Expression expression) {
+        Object value = expression instanceof Literal ? ((Literal)expression).value() : null;
+        return (value instanceof Integer || value instanceof Long) && ((Number)value).longValue() > 0;
+    }
+
+    private static boolean timestamp(Expression expression) {
+        return expression instanceof Literal && ((Literal)expression).value() instanceof Long &&
+                expression.dataType().equals(DataTypes.TimestampType);
+    }
+
+    private static boolean isRelativeTimestamp(Expression expression) {
+        if (!(expression instanceof Subtract)) return false;
+        var relative = (Subtract)expression;
+        if (!(relative.left() instanceof UnresolvedFunction) || !(relative.right() instanceof Literal)) return false;
+        var function = (UnresolvedFunction)relative.left();
+        return function.nameParts().size() == 1 && function.nameParts().head().equalsIgnoreCase("current_timestamp")
+                && function.arguments().isEmpty() && relative.right().dataType().typeName().startsWith("interval");
+    }
+
+    private static boolean literalBoolean(Expression expression, boolean value) {
+        return expression instanceof Literal && Boolean.valueOf(value).equals(((Literal)expression).value());
+    }
+
+    private static boolean boundedInteger(Expression expression, int min, int max) {
+        Object value = expression instanceof Literal ? ((Literal)expression).value() : null;
+        return value instanceof Integer && (Integer)value >= min && (Integer)value <= max;
     }
 
     private static String access(String scope, String action, String resource) {
@@ -565,8 +792,8 @@ public final class SqlGuard {
         if (ref.equalsIgnoreCase("main")) permissions.add(access("table", "snapshotManage", table));
     }
 
-    private static String qualify(String resource) {
-        return resource.equals("polaris") ? "catalog" : "namespace";
+    private String qualify(String resource) {
+        return resource.equals(catalog) ? "catalog" : "namespace";
     }
 
     private static String parent(String object) {
@@ -574,10 +801,11 @@ public final class SqlGuard {
     }
 
     static String inspect(String sql) throws Exception {
-        return new SqlGuard("", Set.of()).inspectStatement(sql);
+        return new SqlGuard("polaris", "", Set.of()).inspectStatement(sql);
     }
 
     private static LogicalPlan parse(String sql) throws Exception {
+        SQLConf.get().setConfString("spark.sql.variable.substitute", "false");
         var spark = new SparkSqlParser();
         try {
             return spark.parsePlan(sql);
@@ -593,11 +821,28 @@ public final class SqlGuard {
     }
 
     private String inspectStatement(String sql) throws Exception {
+        if (sql.matches("(?is)\\s*SHOW\\s+CURRENT\\s+NAMESPACE\\s*")) {
+            return metadataAlias("ShowCurrentNamespace", "SELECT current_catalog() AS catalog, current_database() AS namespace");
+        }
+        if (sql.matches("(?is)\\s*SHOW\\s+CATALOGS\\s*")) {
+            return metadataAlias("ShowCatalogs", "SELECT '" + catalog + "' AS catalog");
+        }
         Set<String> tables = new TreeSet<>();
         List<String> permissions = new ArrayList<>();
         List<String> targets = new ArrayList<>();
         List<String> risks = new ArrayList<>();
         var parsed = parse(sql);
+        Set<String> ctes = new HashSet<>();
+        while (parsed instanceof UnresolvedWith) {
+            var with = (UnresolvedWith)parsed;
+            var relations = with.cteRelations().iterator();
+            while (relations.hasNext()) {
+                var item = relations.next();
+                plan(item._2(), ctes, tables);
+                ctes.add(alias(item._1()));
+            }
+            parsed = with.child();
+        }
         String result = "command";
         if (parsed instanceof InsertIntoStatement) {
             var insert = (InsertIntoStatement) parsed;
@@ -605,7 +850,7 @@ public final class SqlGuard {
             String target = tableWrite(insert.overwrite() ? "overwrite" : "write", insert.table());
             permissions.add(target);
             if (insert.overwrite()) risks.add(risk("overwrite", target));
-            plan(insert.query(), Set.of(), tables);
+            plan(insert.query(), ctes, tables);
         } else if (parsed instanceof UpdateTable) {
             var update = (UpdateTable)parsed;
             String target = tableWrite("update", update.table());
@@ -625,7 +870,7 @@ public final class SqlGuard {
         } else if (parsed instanceof MergeIntoTable) {
             var merge = (MergeIntoTable)parsed;
             permissions.add(tableWrite("merge", merge.targetTable()));
-            plan(merge.sourceTable(), Set.of(), tables);
+            plan(merge.sourceTable(), ctes, tables);
         } else if (parsed instanceof CreateTable) {
             var create = (CreateTable)parsed;
             tableSpec(create.tableSpec());
@@ -640,9 +885,27 @@ public final class SqlGuard {
             String name = object(create.name());
             targets.add(access("target", "table", name));
             permissions.add(access("namespace", "create", parent(name)));
-            plan(create.query(), Set.of(), tables);
+            plan(create.query(), ctes, tables);
         } else if (parsed instanceof ReplaceTable || parsed instanceof ReplaceTableAsSelect) {
-            throw new UnsupportedOperationException("Table replacement is managed by the platform; use CREATE TABLE or INSERT OVERWRITE");
+            String name;
+            boolean create;
+            if (parsed instanceof ReplaceTableAsSelect) {
+                var rtas = (ReplaceTableAsSelect)parsed;
+                tableSpec(rtas.tableSpec());
+                name = object(rtas.name());
+                if (rtas.writeOptions().nonEmpty()) throw new UnsupportedOperationException("Unsupported replacement write options");
+                plan(rtas.query(), ctes, tables);
+                create = rtas.orCreate();
+            } else {
+                var replace = (ReplaceTable)parsed;
+                tableSpec(replace.tableSpec());
+                name = object(replace.name());
+                validateSchema(replace.tableSchema());
+                create = replace.orCreate();
+            }
+            targets.add(access("target", create ? "replaceOrCreate" : "replace", name));
+            permissions.add(access("namespace", "create", parent(name)));
+            risks.add(risk("replace-table", access("table", "overwrite", name)));
         } else if (parsed instanceof CreateTableLikeCommand) {
             throw new UnsupportedOperationException("CREATE TABLE LIKE is unavailable for managed Iceberg; use reviewed SHOW CREATE TABLE output");
         } else if (parsed instanceof DropTable) {
@@ -659,17 +922,17 @@ public final class SqlGuard {
                 permissions.add(access("view", "metadataWrite", name));
             }
             permissions.add(access("namespace", "create", parent(name)));
-            plan(create.query(), Set.of(), tables);
+            plan(create.query(), ctes, tables);
         } else if (parsed instanceof CreateViewCommand) {
             var create = (CreateViewCommand)parsed;
             if (!create.viewType().toString().equals("LocalTempView") || create.name().nameParts().size() != 1 ||
                     create.properties().nonEmpty()) throw new UnsupportedOperationException("Use session temporary views");
             result = "temp\t" + alias(create.name().table());
-            plan(create.plan(), Set.of(), tables);
+            plan(create.plan(), ctes, tables);
         } else if (parsed instanceof AlterViewAs) {
             var alter = (AlterViewAs)parsed;
             permissions.add(access("view", "metadataWrite", object(alter.child())));
-            plan(alter.query(), Set.of(), tables);
+            plan(alter.query(), ctes, tables);
         } else if (parsed instanceof DropView) {
             String target = access("view", "delete", object(((DropView)parsed).child()));
             permissions.add(target);
@@ -704,18 +967,20 @@ public final class SqlGuard {
             } else {
                 var keys = settings != null ? settings.keysIterator() : parsed instanceof UnsetTableProperties
                         ? ((UnsetTableProperties)parsed).propertyKeys().iterator() : null;
-                if (keys != null && tablePropertiesAreRetentionManaged(keys, settings)) {
+                if (keys != null && tablePropertiesAreRetentionManaged(keys, settings, false)) {
                     permissions.add(access("table", "expireSnapshots", name));
                 }
-                if (parsed instanceof AlterColumn && ((AlterColumn)parsed).setDefaultExpression().nonEmpty()) {
-                    throw new UnsupportedOperationException("Column defaults are managed by the platform");
+                if (settings != null && settings.contains("format-version")) {
+                    risks.add(risk("format-upgrade", access("table", "metadataWrite", name)));
+                }
+                if (parsed instanceof AlterColumn) {
+                    var value = ((AlterColumn)parsed).setDefaultExpression();
+                    if (value.isDefined()) throw unsupportedColumnDefault();
                 }
                 if (parsed instanceof AddColumns) {
                     var columns = ((AddColumns)parsed).columnsToAdd().iterator();
                     while (columns.hasNext()) {
-                        if (hasColumnDefault(columns.next())) {
-                            throw new UnsupportedOperationException("Column defaults are managed by the platform");
-                        }
+                        validateColumnDefault(columns.next());
                     }
                 }
                 permissions.add(access("table", "metadataWrite", name));
@@ -768,7 +1033,15 @@ public final class SqlGuard {
             permissions.add(access("table", "metadataRead", object(parsed.children().head())));
         } else if (parsed instanceof SetCommand || parsed instanceof ResetCommand) {
             operation = parsed instanceof SetCommand ? "set_session" : "reset_session";
-            auditReference("setting", sessionSetting(parsed));
+            var key = sessionSetting(parsed);
+            auditReference("setting", key);
+            if (key.equals("spark.wap.branch")) {
+                if (parsed instanceof ResetCommand) auditReference("wapBranchReset", "true");
+                else {
+                    var value = ((SetCommand)parsed).kv().get()._2();
+                    if (value.isDefined()) auditReference("wapBranch", value.get());
+                }
+            }
             result = parsed instanceof SetCommand ? "metadata" : "command";
         } else if (parsed instanceof SetCatalogAndNamespace) {
             String selected = namespace(parsed.children().head());
@@ -787,16 +1060,18 @@ public final class SqlGuard {
             permissions.add(access(qualify(resource), "metadataRead", resource));
             result = "metadata";
         } else if (parsed instanceof ExplainCommand) {
-            plan(((ExplainCommand)parsed).logicalPlan(), Set.of(), tables);
+            plan(((ExplainCommand)parsed).logicalPlan(), ctes, tables);
             result = "metadata";
         } else if (parsed instanceof DescribeQueryCommand) {
-            plan(((DescribeQueryCommand)parsed).plan(), Set.of(), tables);
+            plan(((DescribeQueryCommand)parsed).plan(), ctes, tables);
+            result = "metadata";
+        } else if (parsed instanceof ShowPartitions) {
+            permissions.add(access("table", "metadataRead", object(parsed.children().head())));
             result = "metadata";
         } else if (parsed instanceof ShowFunctions) {
             var functions = (ShowFunctions)parsed;
-            if (functions.userScope() || !functions.systemScope() ||
-                    !namespace(functions.namespace()).equals("polaris")) {
-                throw new UnsupportedOperationException("Use SHOW SYSTEM FUNCTIONS without a namespace");
+            if (!functions.systemScope() || !namespace(functions.namespace()).equals(catalog)) {
+                throw new UnsupportedOperationException("Use SHOW FUNCTIONS without a namespace");
             }
             result = "metadata";
         } else if (parsed instanceof AnalyzeTable || parsed instanceof AnalyzeColumn || parsed instanceof AnalyzeTables) {
@@ -819,12 +1094,12 @@ public final class SqlGuard {
             }
             result = "metadata";
         } else {
-            plan(parsed, Set.of(), tables);
+            plan(parsed, ctes, tables);
             result = "query";
         }
         if (parsed instanceof UpdateTable || parsed instanceof DeleteFromTable || parsed instanceof MergeIntoTable) {
             var expressions = parsed.expressions().iterator();
-            while (expressions.hasNext()) expression(expressions.next(), Set.of(), tables);
+            while (expressions.hasNext()) expression(expressions.next(), ctes, tables);
         }
         if (tables.size() > 32) throw new UnsupportedOperationException("Too many input tables");
         for (String name : tables) {
@@ -841,6 +1116,9 @@ public final class SqlGuard {
         permissions.addAll(auditReferences);
         permissions.addAll(targets);
         permissions.addAll(risks);
+        if (!rewritten.isEmpty()) {
+            permissions.add("rewrite\t" + Base64.getEncoder().encodeToString(rewritten.getBytes(StandardCharsets.UTF_8)));
+        }
         if (parsed instanceof DropBranch || parsed instanceof DropTag) {
             permissions.add(risk("drop-ref", permissions.get(0)));
         }
@@ -853,6 +1131,11 @@ public final class SqlGuard {
 
     private static String risk(String kind, String access) {
         return "risk\t" + kind + access.substring(access.lastIndexOf('\t'));
+    }
+
+    private String metadataAlias(String type, String sql) {
+        return "metadata\n" + access("catalog", "metadataRead", catalog) + "\nstatement\t" + type +
+                "\nrewrite\t" + Base64.getEncoder().encodeToString(sql.getBytes(StandardCharsets.UTF_8));
     }
 
     private static String referenceOperation(boolean create, boolean replace, String refType) {
@@ -878,9 +1161,10 @@ public final class SqlGuard {
                     byte[] body = exchange.getRequestBody().readNBytes(32769);
                     if (body.length <= 32768) {
                         String namespace = exchange.getRequestHeaders().getFirst("X-Sql-Namespace");
+                        String catalog = exchange.getRequestHeaders().getFirst("X-Sql-Catalog");
                         String views = exchange.getRequestHeaders().getFirst("X-Sql-Temp-Views");
                         Set<String> tempViews = views == null || views.isEmpty() ? Set.of() : Set.of(views.split(","));
-                        response = new SqlGuard(namespace == null ? "" : namespace, tempViews)
+                        response = new SqlGuard(catalog == null ? "polaris" : catalog, namespace == null ? "" : namespace, tempViews)
                                 .inspectStatement(new String(body, StandardCharsets.UTF_8))
                                 .getBytes(StandardCharsets.UTF_8);
                         status = 200;
@@ -890,10 +1174,18 @@ public final class SqlGuard {
                 status = 422;
                 response = failure.getMessage().getBytes(StandardCharsets.UTF_8);
             } catch (ParseException failure) {
-                // Only return coordinates. Catalyst diagnostics can contain SQL and literal values.
                 int line = (Integer)failure.start().line().getOrElse(() -> 0);
                 int column = (Integer)failure.start().startPosition().getOrElse(() -> -1) + 1;
-                response = ("{\"line\":" + line + ",\"column\":" + column + "}").getBytes(StandardCharsets.UTF_8);
+                var parameters = failure.getMessageParameters();
+                var hint = parameters.getOrDefault("hint", "").replaceAll("[\\r\\n\\t]", " ").strip();
+                var token = parameters.getOrDefault("error", "").strip();
+                var detail = token.equals("end of input") || token.matches("'[\\p{Punct}]{1,3}'")
+                        ? "Syntax error at " + token : "Unexpected SQL token";
+                if (hint.toUpperCase(Locale.ROOT).matches(".*\\b(EXPECTING|EXTRA INPUT)\\b.*")) {
+                    detail += " " + hint.replaceAll("'[^']{32,}'", "'…'");
+                }
+                if (detail.length() > 300) detail = detail.substring(0, 300);
+                response = new ObjectMapper().writeValueAsBytes(Map.of("line", line, "column", column, "detail", detail));
             } catch (StackOverflowError ignored) {
                 status = 422;
                 response = "SQL is too deeply nested".getBytes(StandardCharsets.UTF_8);

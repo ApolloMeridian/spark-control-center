@@ -26,17 +26,18 @@ import (
 )
 
 type Server struct {
-	Config        Config
-	Store         *Store
-	Key           []byte
-	Providers     map[string]Provider
-	Logger        *slog.Logger
-	slots         chan struct{}
-	requestsSlots chan struct{}
-	directories   directoryCache
-	nodeID        string
-	Requests      atomic.Uint64
-	Denied        atomic.Uint64
+	Config         Config
+	Store          *Store
+	Key            []byte
+	Providers      map[string]Provider
+	Logger         *slog.Logger
+	slots          chan struct{}
+	requestsSlots  chan struct{}
+	sqlResultSlots chan struct{}
+	directories    directoryCache
+	nodeID         string
+	Requests       atomic.Uint64
+	Denied         atomic.Uint64
 }
 type principalKey struct{}
 type principal struct {
@@ -45,7 +46,7 @@ type principal struct {
 }
 
 func NewServer(c Config, store *Store, key []byte, providers map[string]Provider, logger *slog.Logger) *Server {
-	return &Server{Config: c, Store: store, Key: key, Providers: providers, Logger: logger, slots: make(chan struct{}, c.Concurrent), requestsSlots: make(chan struct{}, c.Concurrent*4), directories: newDirectoryCache(), nodeID: newID()}
+	return &Server{Config: c, Store: store, Key: key, Providers: providers, Logger: logger, slots: make(chan struct{}, c.Concurrent), requestsSlots: make(chan struct{}, c.Concurrent*4), sqlResultSlots: make(chan struct{}, 16), directories: newDirectoryCache(), nodeID: newID()}
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()

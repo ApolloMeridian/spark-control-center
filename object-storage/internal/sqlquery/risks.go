@@ -23,7 +23,7 @@ func validRisk(risk statementRisk) bool {
 		return branch || validTable(risk.Resource)
 	case "drop":
 		return validNamespace(risk.Resource) || validTable(risk.Resource)
-	case "purge", "snapshot-change", "expire", "orphan-clean", "drop-ref":
+	case "purge", "snapshot-change", "expire", "orphan-clean", "drop-ref", "format-upgrade", "replace-table":
 		return validTable(risk.Resource)
 	default:
 		return false

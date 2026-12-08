@@ -40,6 +40,11 @@ for (const [sql, expected] of [
   ["UPDATE polaris.events.purchases SET id=1", "command\ntable\tupdate\tpolaris.events.purchases\nstatement\tUpdateTable\nrisk\tupdate-all\tpolaris.events.purchases"],
   ["SELECT * FROM Events.Purchases", "query\ntable\tread\tpolaris.Events.Purchases\nstatement\tSelect"],
   ["SET spark.sql.shuffle.partitions=8", "metadata\nstatement\tSetCommand\noperation\tset_session\nreference\tsetting\tspark.sql.shuffle.partitions"],
+  ["SET spark.sql.sources.partitionOverwriteMode=dynamic", "metadata\nstatement\tSetCommand\noperation\tset_session\nreference\tsetting\tspark.sql.sources.partitionOverwriteMode"],
+  ["SELECT id % 2 FROM range(10) GROUP BY id % 2 HAVING count(*) > 2", "query\nstatement\tSelect"],
+  ["SELECT '${test}'", "query\nstatement\tSelect"],
+  ["ALTER TABLE polaris.events.purchases SET TBLPROPERTIES ('format-version'='3')",
+    "command\ntable\tmetadataWrite\tpolaris.events.purchases\nstatement\tSetTableProperties\nrisk\tformat-upgrade\tpolaris.events.purchases"],
   ["COMMENT ON TABLE events.purchases IS 'Audit fixture'", "command\ntable\tmetadataWrite\tpolaris.events.purchases\nstatement\tCommentOnTable"],
   ["REFRESH TABLE events.purchases", "command\ntable\tmetadataRead\tpolaris.events.purchases\nstatement\tRefreshTable"],
   ["ALTER VIEW polaris.events.v SET TBLPROPERTIES ('comment'='Orders')",
@@ -77,13 +82,27 @@ for (const [sql, expected] of [
   ["DESCRIBE QUERY SELECT * FROM events.purchases", "metadata\ntable\tread\tpolaris.events.purchases\nstatement\tDescribeQueryCommand"],
   ["SHOW SYSTEM FUNCTIONS", "metadata\nstatement\tShowFunctions"],
   ["WITH CTE AS (SELECT 1) SELECT * FROM cte", "query\nstatement\tSelect"],
+  ["WITH source AS (SELECT id FROM polaris.analytics.customers) INSERT INTO polaris.events.purchases SELECT id FROM source",
+    "command\ntable\twrite\tpolaris.events.purchases\ntable\tread\tpolaris.analytics.customers\nstatement\tInsertIntoStatement"],
   ["CREATE NAMESPACE IF NOT EXISTS polaris.analytics", "command\ncatalog\tcreate\tpolaris\nstatement\tCreateNamespace\ntarget\tnamespace\tpolaris.analytics"],
   ["CREATE TABLE polaris.`with-dashes`.items (id INT) USING iceberg COMMENT 'comment' TBLPROPERTIES ('format-version'='2')",
     "command\nnamespace\tcreate\tpolaris.with-dashes\nstatement\tCreateTable\ntarget\ttable\tpolaris.with-dashes.items"],
+  ["CREATE OR REPLACE TABLE polaris.events.purchases USING iceberg AS SELECT 1 AS id",
+    "command\nnamespace\tcreate\tpolaris.events\nstatement\tReplaceTableAsSelect\ntarget\treplaceOrCreate\tpolaris.events.purchases\nrisk\treplace-table\tpolaris.events.purchases"],
 ]) {
   const parsed = inspect(sql);
   assert.equal(parsed.status, 0, parsed.stderr);
   assert.equal(parsed.stdout.trim().replaceAll("\r\n", "\n"), expected);
+}
+for (const [sql, wanted] of [
+  ["CALL polaris.system.remove_orphan_files(table => 'events.purchases', dry_run => true)", "prefix_listing => true"],
+  ["CALL polaris.system.expire_snapshots('events.purchases')", "stream_results => true"],
+]) {
+  const parsed = inspect(sql);
+  assert.equal(parsed.status, 0, parsed.stderr);
+  const rewrite = parsed.stdout.split(/\r?\n/).find((line) => line.startsWith("rewrite\t"));
+  assert(rewrite, parsed.stdout);
+  assert(Buffer.from(rewrite.split("\t")[1], "base64").toString().includes(wanted));
 }
 for (const sql of [
   "SELECT * FROM parquet.`s3a://example/private/`",
@@ -92,14 +111,14 @@ for (const sql of [
   "SELECT * FROM polaris.events.purchases TIMESTAMP AS OF current_timestamp()",
   "DROP TABLE polaris.events.purchases.branch_audit",
   "MERGE WITH SCHEMA EVOLUTION INTO polaris.events.purchases t USING events.new_rows s ON t.id=s.id WHEN MATCHED THEN UPDATE SET *",
-  "CREATE OR REPLACE TABLE polaris.events.purchases USING iceberg AS SELECT 1 AS id",
-  "ALTER TABLE polaris.events.purchases SET TBLPROPERTIES ('format-version'='3')",
+  "CREATE OR REPLACE TABLE polaris.events.purchases USING parquet AS SELECT 1 AS id",
+  "ALTER TABLE polaris.events.purchases UNSET TBLPROPERTIES ('format-version')",
   "ALTER TABLE polaris.events.purchases ADD COLUMN test INT DEFAULT 1",
+  "ALTER TABLE polaris.events.purchases ADD COLUMN test STRING DEFAULT reflect('java.lang.System', 'getenv', 'PATH')",
   "CALL polaris.system.remove_orphan_files(table => 'events.purchases', dry_run => false, prefix_listing => true, location => 's3://other')",
   "CALL polaris.system.fast_forward('events.purchases', 'main')",
   "CALL polaris.system.rewrite_data_files(table=>'events.purchases',options=>map('rewrite-all', upper('true')))",
-  "CALL polaris.system.remove_orphan_files(table => 'events.purchases', dry_run => true)",
-  "CALL polaris.system.expire_snapshots('events.purchases')",
+  "CALL polaris.system.expire_snapshots(table => 'events.purchases', stream_results => false)",
   "CALL polaris.system.register_table('events.purchases')",
   "ANALYZE TABLE polaris.events.purchases COMPUTE STATISTICS",
   "DROP TABLE polaris.events.purchases.files PURGE",

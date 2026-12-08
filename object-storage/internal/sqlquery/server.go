@@ -12,9 +12,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,12 +26,17 @@ import (
 var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 
 type Server struct {
-	db            *pgxpool.Pool
-	clients       *clients
-	cfg           Config
-	workers       chan struct{}
-	wake          chan struct{}
-	metadataSlots chan struct{}
+	db              *pgxpool.Pool
+	clients         *clients
+	cfg             Config
+	workers         chan struct{}
+	wake            chan struct{}
+	metadataSlots   chan struct{}
+	engineHealthMu  sync.RWMutex
+	engineHealthErr error
+	engineHealthAt  time.Time
+	dispatchDone    chan struct{}
+	csvSlots        chan struct{}
 }
 
 type actor struct {
@@ -54,6 +61,8 @@ type grant struct {
 	UUID    string   `json:"tableUuid"`
 	Scope   string   `json:"scope"`
 	Actions []string `json:"actions"`
+	Preset  string   `json:"preset,omitempty"`
+	PinUUID bool     `json:"pinUuid,omitempty"`
 	version string
 }
 type column struct {
@@ -69,8 +78,22 @@ type query struct {
 	Pages           int               `json:"pages"`
 	Truncated       bool              `json:"truncated"`
 	Message         string            `json:"message,omitempty"`
+	ErrorClass      string            `json:"errorClass,omitempty"`
+	ErrorSummary    string            `json:"errorSummary,omitempty"`
+	DriverLog       string            `json:"driverLog,omitempty"`
+	HasDriverLog    bool              `json:"hasDriverLog"`
 	Operation       string            `json:"operationId,omitempty"`
 	Created         time.Time         `json:"createdAt"`
+	Started         *time.Time        `json:"startedAt,omitempty"`
+	Finished        *time.Time        `json:"finishedAt,omitempty"`
+	DurationMS      int64             `json:"durationMs"`
+	ActorName       string            `json:"actorName"`
+	OwnerID         string            `json:"-"`
+	Preview         string            `json:"statementPreview"`
+	StatementType   string            `json:"statementType"`
+	OperationName   string            `json:"operationName"`
+	TargetResources []string          `json:"targetResources"`
+	StatementCount  int               `json:"statementCount"`
 	Expires         *time.Time        `json:"expiresAt,omitempty"`
 	ResultState     string            `json:"resultState"`
 	Catalog         string            `json:"-"`
@@ -79,6 +102,7 @@ type query struct {
 	Ordinal         int               `json:"ordinal"`
 	Steps           []query           `json:"steps,omitempty"`
 	RefreshBranches []string          `json:"refreshBranches,omitempty"`
+	SafetyDefaults  []string          `json:"safetyDefaults,omitempty"`
 	AuditOutcome    map[string]string `json:"-"`
 	AuditObjects    map[string]string `json:"-"`
 	EngineSucceeded bool              `json:"-"`
@@ -140,9 +164,16 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 		db.Close()
 		return nil, errors.New("SQL database initialization failed")
 	}
-	s := &Server{db: db, clients: client, cfg: cfg, workers: make(chan struct{}, cfg.Workers), wake: make(chan struct{}, 1), metadataSlots: make(chan struct{}, 2)}
+	if cfg.MetadataConcurrency == 0 {
+		cfg.MetadataConcurrency = 16
+	}
+	if cfg.PerUser == 0 {
+		cfg.PerUser = 3
+	}
+	s := &Server{db: db, clients: client, cfg: cfg, workers: make(chan struct{}, cfg.Workers), wake: make(chan struct{}, 1), metadataSlots: make(chan struct{}, cfg.MetadataConcurrency), dispatchDone: make(chan struct{}), csvSlots: make(chan struct{}, 2)}
 	go s.dispatch(ctx)
 	go s.maintainHistory(ctx)
+	go s.monitorEngineAuth(ctx)
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -160,7 +191,13 @@ func Open(ctx context.Context, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) Close() { s.db.Close() }
+func (s *Server) Close() {
+	select {
+	case <-s.dispatchDone:
+	case <-time.After(30 * time.Second):
+	}
+	s.db.Close()
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -177,8 +214,12 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("GET /v1/tables", s.auth(s.tables))
+	mux.HandleFunc("GET /v1/catalog", s.auth(func(w http.ResponseWriter, _ *http.Request, _ user) {
+		reply(w, 200, map[string]string{"name": s.cfg.catalogName()}, "")
+	}))
 	mux.HandleFunc("GET /v1/namespaces", s.auth(s.namespaces))
 	mux.HandleFunc("GET /v1/table", s.auth(s.table))
+	mux.HandleFunc("GET /v1/table/ddl", s.auth(s.tableDDL))
 	mux.HandleFunc("GET /v1/table/snapshots", s.auth(s.tableSnapshots))
 	mux.HandleFunc("GET /v1/table/evolution", s.auth(s.tableEvolution))
 	mux.HandleFunc("GET /v1/views", s.auth(s.views))
@@ -187,6 +228,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/grants", s.auth(s.grants))
 	mux.HandleFunc("PUT /v1/grants", s.auth(s.grant))
 	mux.HandleFunc("DELETE /v1/grants", s.auth(s.revoke))
+	mux.HandleFunc("GET /v1/scripts", s.auth(s.listSavedScripts))
+	mux.HandleFunc("PUT /v1/scripts/{id}", s.auth(s.saveScript))
+	mux.HandleFunc("DELETE /v1/scripts/{id}", s.auth(s.deleteScript))
 	mux.HandleFunc("POST /v1/queries", s.auth(s.submit))
 	mux.HandleFunc("GET /v1/queries", s.auth(s.history))
 	mux.HandleFunc("GET /v1/queries/{id}", s.auth(s.status))
@@ -359,50 +403,91 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 404, nil, "result unavailable")
 		return
 	}
+	select {
+	case s.csvSlots <- struct{}{}:
+		defer func() { <-s.csvSlots }()
+	default:
+		reply(w, 429, nil, "CSV export is busy; retry shortly")
+		return
+	}
+	file, err := os.CreateTemp("", "spark-sql-*.csv")
+	if err != nil {
+		reply(w, 503, nil, "CSV export unavailable")
+		return
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := s.prepareCSV(r.Context(), file, q); err != nil {
+		reply(w, 503, nil, "could not assemble CSV; retry before the result expires")
+		return
+	}
+	if !s.canRead(r.Context(), x, q, ids) {
+		reply(w, 404, nil, "result unavailable")
+		return
+	}
+	size, err := file.Seek(0, io.SeekEnd)
+	if err == nil {
+		_, err = file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		reply(w, 503, nil, "CSV export unavailable")
+		return
+	}
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
 		reply(w, 503, nil, "audit unavailable")
 		return
 	}
 	defer tx.Rollback(r.Context())
-	if audit(r.Context(), tx, x, q.ID, "SQL_DOWNLOAD", "SUCCESS", "CSV stream opened") != nil || tx.Commit(r.Context()) != nil {
+	if audit(r.Context(), tx, x, q.ID, "SQL_DOWNLOAD", "SUCCESS", "CSV export prepared") != nil || tx.Commit(r.Context()) != nil {
 		reply(w, 503, nil, "audit unavailable")
 		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="query-`+q.ID+`.csv"`)
-	writer := csv.NewWriter(w)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	_, _ = io.Copy(w, file)
+}
+
+func (s *Server) prepareCSV(ctx context.Context, target io.Writer, q query) error {
+	writer := csv.NewWriter(target)
 	headers := make([]string, len(q.Columns))
 	for i, c := range q.Columns {
 		raw, _ := json.Marshal(c.Name)
 		headers[i] = csvCell(raw)
 	}
-	if writer.Write(headers) != nil {
-		return
+	if err := writer.Write(headers); err != nil {
+		return err
 	}
+	count := 0
 	for i := 1; i <= q.Pages; i++ {
-		if i > 1 && !s.canRead(r.Context(), x, q, ids) {
-			panic(http.ErrAbortHandler)
-		}
-		page, err := s.clients.read(r.Context(), q.ID, i)
+		page, err := s.clients.read(ctx, q.ID, i)
 		if err != nil {
-			panic(http.ErrAbortHandler)
+			return err
 		}
 		for _, row := range page.Rows {
+			count++
+			if len(row) != len(q.Columns) || count > q.Rows {
+				return errors.New("invalid stored result schema or row count")
+			}
 			cells := make([]string, len(row))
 			for j, value := range row {
 				cells[j] = csvCell(value)
 			}
-			if writer.Write(cells) != nil {
-				return
+			if err := writer.Write(cells); err != nil {
+				return err
 			}
 		}
 		writer.Flush()
-		if writer.Error() != nil {
-			return
+		if err := writer.Error(); err != nil {
+			return err
 		}
 	}
+	if count != q.Rows {
+		return errors.New("stored result is incomplete")
+	}
 	writer.Flush()
+	return writer.Error()
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request, x user) {

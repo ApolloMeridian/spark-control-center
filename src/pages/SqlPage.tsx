@@ -1,11 +1,12 @@
 import {
-  App, Button, Card, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
-  Tag, Typography,
+  Alert, App, Button, Card, Checkbox, Collapse, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
+  Tag, Tooltip, Typography,
 } from "antd";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { useAuth } from "../auth";
-import SqlCatalog, { quoteRelation, sqlRequest as request, SqlRequestError, useSqlCatalogWidth } from "../components/SqlCatalog";
+import SqlCatalog, { icebergMaintenanceSQL, quoteRelation, sqlRequest as request, SqlRequestError, useSqlCatalogWidth } from "../components/SqlCatalog";
+import type { CatalogNode } from "../components/SqlCatalog";
 import type { SqlEditorHandle } from "../components/SqlEditor";
 import { useI18n } from "../i18n";
 import { hasPermission } from "../permissions";
@@ -37,6 +38,19 @@ interface Query {
   ordinal: number;
   steps?: Query[];
   refreshBranches?: string[];
+  operationId?: string;
+  actorName?: string;
+  statementPreview?: string;
+  statementType?: string;
+  operationName?: string;
+  targetResources?: string[];
+  statementCount?: number;
+  startedAt?: string;
+  durationMs?: number;
+  errorClass?: string;
+  errorSummary?: string;
+  driverLog?: string;
+  safetyDefaults?: string[];
 }
 
 const SqlEditor = lazy(() => import("../components/SqlEditor"));
@@ -59,6 +73,17 @@ const privilegeLabels = {
   branchWrite: ["Write to branches", "写入分支"],
 } as const;
 const levels = Object.keys(privilegeLabels) as (keyof typeof privilegeLabels)[];
+const grantPresets = {
+  reader: ["read", "metadataRead", "snapshotRead"],
+  editor: ["write", "overwrite", "update", "deleteRows", "merge", "create", "branchWrite"],
+  maintainer: ["metadataWrite", "rewriteDataFiles", "rewriteManifests", "expireSnapshots", "previewOrphanFiles", "referenceManage", "snapshotManage"],
+  owner: ["delete", "purge", "deleteOrphanFiles"],
+};
+const presetLabels = {
+  reader: ["Reader", "只读分析"], editor: ["Editor", "数据读写"],
+  maintainer: ["Maintainer", "表运维治理"], owner: ["Owner", "目录全权管理"],
+};
+type Preset = keyof typeof grantPresets;
 const availablePrivilege = (scope: Grant["scope"], action: string) =>
   ((scope !== "table" && scope !== "view") || action !== "create") &&
   (scope !== "view" || ["read", "delete", "metadataRead", "metadataWrite"].includes(action));
@@ -73,6 +98,8 @@ const riskLabels = {
   expire: ["Expire snapshots", "清理过期快照"],
   "orphan-clean": ["Delete orphan files", "删除孤儿文件"],
   "drop-ref": ["Drop a branch or tag", "删除分支或标签"],
+  "format-upgrade": ["Upgrade Iceberg format", "升级 Iceberg 表格式"],
+  "replace-table": ["Replace existing table", "替换现有表"],
 } as const;
 type SqlRisk = { kind: keyof typeof riskLabels; resource: string; statement: number };
 type SqlSubmission = { sql: string; requestId: string; acknowledgedRisks?: string[] };
@@ -91,8 +118,34 @@ const jsonBody = (method: string, body: object): RequestInit => ({
 });
 
 const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
+const duration = (milliseconds: number) => milliseconds < 1000 ? `${milliseconds} ms` : `${(milliseconds / 1000).toFixed(1)} s`;
+const types = ["SELECT", "DDL", "DML", "MAINTENANCE", "SCRIPT"];
+const typeColors: Record<string, string> = { SELECT: "blue", DDL: "purple", DML: "orange", MAINTENANCE: "cyan", SCRIPT: "geekblue" };
+type Worksheet = { id: string; name: string; sql: string; queryId?: string };
+const firstSheet: Worksheet = { id: "worksheet-1", name: "SQL 1", sql: "SELECT 1 AS result" };
+type SavedScript = { id: string; name: string; sql: string; updatedAt: string };
+const exampleTable = "polaris.namespace.table_name";
+const scriptTemplates = [
+  { label: ["Compact data files", "合并小文件"], sql: icebergMaintenanceSQL(exampleTable, "rewrite_data_files") },
+  { label: ["Expire snapshots", "清理过期快照"], sql: icebergMaintenanceSQL(exampleTable, "expire_snapshots") },
+  { label: ["Preview orphan files", "预览孤儿文件"], sql: icebergMaintenanceSQL(exampleTable, "remove_orphan_files") },
+  { label: ["Inspect table metadata", "巡检元数据"], sql: icebergMaintenanceSQL(exampleTable, "files") },
+  { label: ["Read historical snapshot", "读取历史快照"], sql: `SELECT * FROM ${quoteRelation(exampleTable)} VERSION AS OF 'baseline' LIMIT 100;` },
+  { label: ["Upgrade to Iceberg v3", "升级到 Iceberg v3"], sql: `ALTER TABLE ${quoteRelation(exampleTable)} SET TBLPROPERTIES ('format-version' = '3');` },
+];
 
-function HistoryStatement({ id, en }: { id: string; en: boolean }) {
+function drafts(key: string): Worksheet[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (Array.isArray(saved) && saved.length && saved.length <= 12 &&
+      saved.every((sheet) => typeof sheet?.id === "string" && typeof sheet?.name === "string" && typeof sheet?.sql === "string")) {
+      return saved;
+    }
+  } catch { /* The editor also works without browser storage. */ }
+  return [firstSheet];
+}
+
+function HistoryStatement({ id, en, onLoad }: { id: string; en: boolean; onLoad?: (sql: string) => void }) {
   const [text, setText] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -105,28 +158,81 @@ function HistoryStatement({ id, en }: { id: string; en: boolean }) {
   }, [id, attempt]);
   if (failed) return <Button onClick={() => { setFailed(false); setAttempt(attempt + 1); }}>{en ? "Retry loading SQL" : "重试加载 SQL"}</Button>;
   if (text === undefined) return <Typography.Text type="secondary">{en ? "Loading SQL…" : "正在加载 SQL…"}</Typography.Text>;
-  return text ? <pre className="sql-history-text">{text}</pre> :
+  return text ? <><Typography.Text copyable={{ text }}>
+    {onLoad && <Button type="link" size="small" onClick={() => onLoad(text)}>{en ? "Load into editor" : "载入编辑器"}</Button>}
+  </Typography.Text><pre className="sql-history-text">{text}</pre></> :
     <Typography.Text type="secondary">{en ? "SQL text was not saved" : "未保存 SQL 文本"}</Typography.Text>;
 }
 
+function QueryDiagnostics({ item, en }: { item: Query; en: boolean }) {
+  const [errorsOnly, setErrorsOnly] = useState(false);
+  const log = item.driverLog ?? "";
+  const excerpt = errorsOnly ? log.split("\n").filter((line) => /error|warn|exception|caused by/i.test(line)).join("\n") : log;
+  return <>
+    {(item.errorSummary || item.message) && item.state === "failed" && <Alert type="error" showIcon
+      message={<Space wrap>{item.errorClass && <Tag color="red">{item.errorClass}</Tag>}{item.errorSummary ?? item.message}</Space>} />}
+    {log && <Collapse key={item.id} size="small" defaultActiveKey={item.state === "failed" ? ["operation"] : []} items={[{
+      key: "operation", label: en ? "Spark operation log" : "Spark 操作日志",
+      children: <Space direction="vertical" className="sql-full-width">
+        <Space wrap>
+          <Checkbox checked={errorsOnly} onChange={(event) => setErrorsOnly(event.target.checked)}>ERROR / WARN</Checkbox>
+          <Typography.Text copyable={{ text: excerpt }}>{en ? "Copy log" : "复制日志"}</Typography.Text>
+        </Space>
+        <pre className="sql-operation-log">{excerpt || (en ? "No matching lines" : "没有匹配的日志")}</pre>
+      </Space>,
+    }]} />}
+  </>;
+}
+
 export default function SqlPage() {
+  const { session } = useAuth();
+  const key = session ? `spark-console:sql-worksheets:${session.tenantId}:${session.id}` : "";
+  return <SqlWorkbench key={key} draftKey={key} />;
+}
+
+function SqlWorkbench({ draftKey }: { draftKey: string }) {
   const { locale } = useI18n();
   const en = locale === "en-US";
   const { message } = App.useApp();
   const { session } = useAuth();
   const manager = hasPermission(session, "sqlManage");
-  const [sql, setSql] = useState("SELECT 1 AS result");
+  const [sheets, setSheets] = useState(() => draftKey ? drafts(draftKey) : [firstSheet]);
+  const [sheetId, setSheetId] = useState(() => sheets[0].id);
+  const worksheet = sheets.find((sheet) => sheet.id === sheetId) ?? sheets[0];
+  const sql = worksheet.sql;
+  const setSql = (text: string) => setSheets((current) => current.map((sheet) => sheet.id === worksheet.id ? { ...sheet, sql: text } : sheet));
+  const addSheet = (text = "", name?: string) => {
+    if (sheets.length >= 12) {
+      void message.warning(en ? "Close a worksheet before opening another." : "请先关闭一个工作表。");
+      return;
+    }
+    const id = crypto.randomUUID();
+    setSheets((current) => [...current, { id, name: name ?? `SQL ${current.length + 1}`, sql: text }]);
+    setSheetId(id);
+  };
+  useEffect(() => {
+    if (!draftKey) return;
+    try { localStorage.setItem(draftKey, JSON.stringify(sheets)); } catch { /* Limited browser storage. */ }
+  }, [draftKey, sheets]);
   const editor = useRef<SqlEditorHandle>(null);
   const [tab, setTab] = useState("result");
   const [catalogWidth, setCatalogWidth] = useSqlCatalogWidth();
   const [changed, setChanged] = useState<{ name: string } | { branches: string[] }>();
-  const [queryID, setQueryID] = useState("");
+  const queryID = worksheet.queryId ?? "";
+  const setQueryID = (id: string) => setSheets((current) => current.map((sheet) => sheet.id === worksheet.id ? { ...sheet, queryId: id } : sheet));
   const [query, setQuery] = useState<Query>();
   const [stepID, selectStep] = useState("");
   const [stepResult, setStepResult] = useState<Query>();
   const [history, setHistory] = useState<Query[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
-  const [historyHasNext, setHistoryHasNext] = useState(false);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historySize, setHistorySize] = useState(20);
+  const [historyQ, setHistoryQ] = useState("");
+  const [historyStates, setHistoryStates] = useState<string[]>([]);
+  const [historyType, setHistoryType] = useState("");
+  const [historyWindow, setHistoryWindow] = useState(0);
+  const [historyScope, setHistoryScope] = useState("mine");
+  const [refreshHistory, setRefreshHistory] = useState(0);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [page, setPage] = useState(1);
@@ -138,12 +244,33 @@ export default function SqlPage() {
   const [grantTable, setGrantTable] = useState("");
   const [grantScope, setGrantScope] = useState<Grant["scope"]>("table");
   const [grantActions, setGrantActions] = useState<string[]>(["read", "metadataRead"]);
+  const [grantPreset, setGrantPreset] = useState<Preset>("reader");
+  const [pinUUID, setPinUUID] = useState(false);
+  const [catalogItems, setCatalogItems] = useState<CatalogNode[]>([]);
+  const [catalogColumns, setCatalogColumns] = useState<string[]>([]);
+  const [catalogName, setCatalogName] = useState("polaris");
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ name: string }>("/catalog", { signal: controller.signal }).then(({ name }) => {
+      if (!controller.signal.aborted && typeof name === "string" && /^[a-z_][a-z0-9_]{0,127}$/.test(name)) setCatalogName(name);
+    }).catch(() => { /* Older gateways use the default catalog name. */ });
+    return () => controller.abort();
+  }, []);
+  const [library, setLibrary] = useState(false);
+  const [savedScripts, setSavedScripts] = useState<SavedScript[]>([]);
+  const [scriptName, setScriptName] = useState("");
   const notify = useCallback((error: unknown) => {
     void message.error(error instanceof Error ? error.message : String(error));
   }, [message]);
   const refreshGrants = useCallback(async () => {
     setGrants(await request<GrantsInfo>("/grants"));
   }, []);
+  const refreshScripts = useCallback(async () => {
+    setSavedScripts(await request<SavedScript[]>("/scripts"));
+  }, []);
+  useEffect(() => {
+    if (library) void refreshScripts().catch(notify);
+  }, [library, refreshScripts, notify]);
   useEffect(() => {
     if (tab === "grants" && manager) void refreshGrants().catch(notify);
   }, [tab, manager, notify, refreshGrants]);
@@ -151,16 +278,21 @@ export default function SqlPage() {
     if (tab !== "history") return;
     const controller = new AbortController();
     setHistoryBusy(true);
-    void request<{ queries: Query[]; hasNext: boolean }>(`/queries?page=${historyPage}`, { signal: controller.signal })
+    const params = new URLSearchParams({ page: String(historyPage), pageSize: String(historySize), scope: historyScope });
+    if (historyQ) params.set("q", historyQ);
+    if (historyStates.length) params.set("state", historyStates.join(","));
+    if (historyType) params.set("type", historyType);
+    if (historyWindow) params.set("from", new Date(Date.now() - historyWindow * 3600_000).toISOString());
+    void request<{ queries: Query[]; total: number }>(`/queries?${params}`, { signal: controller.signal })
       .then((data) => {
         if (controller.signal.aborted) return;
         setHistory(data.queries);
-        setHistoryHasNext(data.hasNext);
+        setHistoryTotal(data.total ?? data.queries.length);
       })
       .catch((error) => { if (!controller.signal.aborted) notify(error); })
       .finally(() => { if (!controller.signal.aborted) setHistoryBusy(false); });
     return () => controller.abort();
-  }, [tab, historyPage, notify]);
+  }, [tab, historyPage, historySize, historyScope, historyQ, historyStates, historyType, historyWindow, refreshHistory, notify]);
   useEffect(() => {
     const deadlines = [query, stepResult, ...history].flatMap((item) => item?.resultState === "available" && item.expiresAt ? [Date.parse(item.expiresAt)] : []);
     const next = Math.min(...deadlines.filter((deadline) => deadline > now));
@@ -190,6 +322,7 @@ export default function SqlPage() {
         });
         if (branches.length) setChanged({ branches: [...new Set(branches)] });
         if (active(next)) timer = window.setTimeout(() => void poll(), 1000);
+        else setRefreshHistory((value) => value + 1);
       } catch (error) {
         if (!controller.signal.aborted) notify(error);
       }
@@ -197,6 +330,18 @@ export default function SqlPage() {
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [queryID, notify]);
+  useEffect(() => {
+    if (!active(query)) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [query]);
+  useEffect(() => {
+    if (!query?.steps?.length || active(query) || stepID) return;
+    const step = query.steps.find((item) => item.state === "failed") ??
+      [...query.steps].reverse().find((item) => item.resultState === "available" || item.resultState === "expired") ??
+      query.steps.at(-1);
+    if (step) selectStep(step.id);
+  }, [query, stepID]);
   useEffect(() => {
     setPage(1);
     setStepResult(undefined);
@@ -225,7 +370,7 @@ export default function SqlPage() {
   }, [pages, page, resultId, notify]);
 
   async function submit(confirmed?: SqlSubmission) {
-    if (loading || (confirmation && !confirmed)) return;
+    if (loading || active(query) || (confirmation && !confirmed)) return;
     const submission = confirmed ?? { sql: editor.current?.executionText() ?? sql, requestId: crypto.randomUUID() };
     if (!submission.sql.trim()) return;
     setLoading(true);
@@ -233,6 +378,7 @@ export default function SqlPage() {
       const next = await request<{ id: string }>("/queries", jsonBody("POST", submission));
       confirm(undefined);
       setQueryID(next.id);
+      setRefreshHistory((value) => value + 1);
       setTab("result");
     } catch (error) {
       const risks = confirmationRisks(error);
@@ -242,7 +388,7 @@ export default function SqlPage() {
         if (error instanceof SqlRequestError && error.status === 400) {
           const detail = error.payload.error as { class?: string; line?: number; column?: number } | undefined;
           if (detail?.class === "PARSE_SYNTAX_ERROR" && Number.isInteger(detail.line) && Number.isInteger(detail.column) && detail.line! > 0 && detail.column! > 0) {
-            editor.current?.showSyntaxError(detail.line!, detail.column!, en ? "Invalid Spark SQL syntax" : "Spark SQL 语法错误");
+            editor.current?.showSyntaxError(detail.line!, detail.column!, error.message);
           }
         }
         notify(error);
@@ -253,7 +399,7 @@ export default function SqlPage() {
   }
   async function updateGrant(method: "PUT" | "DELETE", userId: string, scope: Grant["scope"], table: string, actions: string[]) {
     try {
-      await request("/grants", jsonBody(method, { userId, scope, table, actions }));
+      await request("/grants", jsonBody(method, { userId, scope, table, actions, pinUuid: method === "PUT" && pinUUID }));
       await refreshGrants();
     } catch (error) { notify(error); }
   }
@@ -264,19 +410,43 @@ export default function SqlPage() {
   };
   const stateTag = (item: Query) => <Tag color={item.state === "succeeded" ? "green" : item.state === "failed" ? "red" : active(item) ? "blue" : "default"}>{stateLabels[item.state]}</Tag>;
   const tableLabel = en ? "Table" : "表";
+  const runningStep = query?.steps?.find((item) => active(item));
+  const selectPreset = (preset: Preset, scope: Grant["scope"]) => {
+    const order = Object.keys(grantPresets) as Preset[];
+    return order.slice(0, order.indexOf(preset) + 1).flatMap((level) => grantPresets[level]).filter((action) => availablePrivilege(scope, action));
+  };
   const result = query ? (
     <Space direction="vertical" className="sql-full-width">
       <Space wrap>{stateTag(query)}
-        {query.message && <Typography.Text type="danger">{query.message}</Typography.Text>}
+        {active(query) && <Typography.Text type="secondary">
+          {query.startedAt && `${en ? "Elapsed" : "已运行"} ${duration(Math.max(0, now - Date.parse(query.startedAt)))}`}
+          {runningStep && ` · ${en ? "Step" : "步骤"} ${runningStep.ordinal} / ${query.statementCount}`}
+        </Typography.Text>}
+        {query.state === "running" && <Tag>{(runningStep?.operationId ?? query.operationId)
+          ? (en ? "Submitted to Spark" : "已下发至 Spark")
+          : (en ? "Preparing engine session" : "正在准备引擎会话")}</Tag>}
+        {(runningStep?.operationId ?? displayed?.operationId) && <Typography.Text code copyable>
+          {runningStep?.operationId ?? displayed?.operationId}
+        </Typography.Text>}
       </Space>
       {!!query.steps?.length && <Tabs size="small" activeKey={stepID} onChange={selectStep} items={query.steps.map((step) => ({
         key: step.id,
         disabled: active(step),
-        label: <Space>{en ? `Statement ${step.ordinal}` : `语句 ${step.ordinal}`}{stateTag(step)}</Space>,
+        label: <Tooltip title={step.statementPreview}><Space>
+          {en ? `Statement ${step.ordinal}` : `语句 ${step.ordinal}`}
+          {step.operationName && <Typography.Text type="secondary">{step.operationName}</Typography.Text>}
+          {step.durationMs !== undefined && <Typography.Text type="secondary">{duration(step.durationMs)}</Typography.Text>}
+          {!!step.rowCount && <Typography.Text type="secondary">{step.rowCount.toLocaleString(locale)} {en ? "rows" : "行"}</Typography.Text>}
+          {stateTag(step)}
+        </Space></Tooltip>,
       }))} />}
+      {displayed && <QueryDiagnostics key={displayed.id} item={displayed} en={en} />}
       <Space wrap>
-        {stepID && displayed?.message && <Typography.Text type="danger">{displayed.message}</Typography.Text>}
-        {!queryExpired && displayed?.columns && <Button href={apiUrl(`/v1/sql/queries/${displayed.id}/download`)}>{en ? "Download CSV" : "下载 CSV"}</Button>}
+        {displayed?.safetyDefaults?.map((field) => <Tooltip key={field}
+          title={en ? "Safety setting added by the SQL gateway" : "SQL 网关自动补充的安全参数"}>
+          <Tag color="cyan">{field} =&gt; true</Tag>
+        </Tooltip>)}
+        {!queryExpired && !!displayed?.columns?.length && <Button href={apiUrl(`/v1/sql/queries/${displayed.id}/download`)}>{en ? "Download CSV" : "下载 CSV"}</Button>}
         {displayed?.truncated && <Tag color="gold">{en ? "Result limit reached" : "已达结果上限"}</Tag>}
         {queryExpired && <Tag color="gold">{expiredLabel}</Tag>}
         {displayed?.resultState === "unavailable" && <Tag color="gold">{en ? "Result unavailable" : "结果不可访问"}</Tag>}
@@ -285,7 +455,7 @@ export default function SqlPage() {
             ? (en ? "Rows appended to " : "已追加数据到 ") + displayed.writeTable
             : `${displayed.rowCount.toLocaleString(locale)} ${en ? "rows stored" : "行已保存"}`}</Typography.Text>}
       </Space>
-      {!queryExpired && displayed?.columns && <Table
+      {!queryExpired && !!displayed?.columns?.length && <Table
         size="small" rowKey="id" pagination={false} scroll={{ x: "max-content" }}
         columns={displayed.columns.map((column, i) => ({
           key: i, title: column.columnName, render: (_, row) => cell(row.cells[i]),
@@ -303,6 +473,27 @@ export default function SqlPage() {
 
   return <div className="sql-workspace">
     <Typography.Title level={2}>{en ? "SQL workspace" : "SQL 工作台"}</Typography.Title>
+    <Drawer open={library} onClose={() => setLibrary(false)} title={en ? "SQL scripts" : "SQL 脚本"} width={500}>
+      <Space direction="vertical" className="sql-full-width">
+        <Space>
+          <Input maxLength={100} value={scriptName} onChange={(event) => setScriptName(event.target.value)} placeholder={en ? "Script name" : "脚本名称"} />
+          <Button disabled={!scriptName.trim() || !sql.trim()} type="primary" onClick={() => void request(
+            `/scripts/${crypto.randomUUID()}`, jsonBody("PUT", { name: scriptName, sql }),
+          ).then(() => { setScriptName(""); return refreshScripts(); }).catch(notify)}>{en ? "Save worksheet" : "保存工作表"}</Button>
+        </Space>
+        <Typography.Title level={5}>{en ? "Saved scripts" : "已保存脚本"}</Typography.Title>
+        {!savedScripts.length && <Typography.Text type="secondary">{en ? "No saved scripts" : "暂无保存的脚本"}</Typography.Text>}
+        {savedScripts.map((script) => <Space key={script.id} wrap>
+          <Button type="link" onClick={() => { addSheet(script.sql, script.name); setLibrary(false); }}>{script.name}</Button>
+          <Popconfirm title={en ? "Delete saved script?" : "删除已保存的脚本？"} onConfirm={() => request(
+            `/scripts/${script.id}`, { method: "DELETE", headers: { "X-Requested-With": "SparkControlCenter" } },
+          ).then(refreshScripts).catch(notify)}><Button danger type="link">{en ? "Delete" : "删除"}</Button></Popconfirm>
+        </Space>)}
+        <Typography.Title level={5}>{en ? "Maintenance templates" : "运维模板"}</Typography.Title>
+        {scriptTemplates.map(({ label, sql: text }) => <Button key={label[0]}
+          onClick={() => { addSheet(text.replaceAll("polaris", catalogName), label[en ? 0 : 1]); setLibrary(false); }}>{label[en ? 0 : 1]}</Button>)}
+      </Space>
+    </Drawer>
     <Modal open={!!confirmation} title={en ? "Confirm SQL operations" : "确认 SQL 操作"}
       okText={en ? "Run SQL" : "确认执行"} cancelText={en ? "Cancel" : "取消"}
       okButtonProps={{ danger: true }} confirmLoading={loading}
@@ -320,15 +511,28 @@ export default function SqlPage() {
       ))}</ul>
     </Modal>
     <div className="sql-panels" style={{ "--sql-catalog-width": `${catalogWidth}px` } as CSSProperties}>
-      <SqlCatalog en={en} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={setSql} />
+      <SqlCatalog key={catalogName} en={en} catalogName={catalogName} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={setSql}
+        onCatalogItems={setCatalogItems} onColumns={setCatalogColumns} />
       <div className="sql-main">
-        <Card size="small" title={en ? "Spark SQL" : "Spark SQL 查询"}>
+        <Card size="small" title={en ? "Spark SQL" : "Spark SQL 查询"}
+          extra={<Button size="small" onClick={() => setLibrary(true)}>{en ? "Scripts" : "脚本"}</Button>}>
           <Space direction="vertical" className="sql-full-width">
+            <Tabs className="sql-worksheet-tabs" size="small" type="editable-card" activeKey={worksheet.id}
+              onChange={setSheetId} items={sheets.map((sheet) => ({ key: sheet.id, label: sheet.name, closable: sheets.length > 1 }))}
+              onEdit={(target, action) => {
+                if (action === "add") addSheet();
+                else if (typeof target === "string" && sheets.length > 1) {
+                  const remaining = sheets.filter((sheet) => sheet.id !== target);
+                  setSheets(remaining);
+                  if (sheetId === target) setSheetId(remaining[0].id);
+                }
+              }} />
             <Suspense fallback={<div className="sql-editor" aria-busy="true" />}>
-              <SqlEditor ref={editor} value={sql} onChange={setSql} onRun={() => void submit()} />
+              <SqlEditor key={worksheet.id} ref={editor} value={sql} onChange={setSql} onRun={() => void submit()} catalogName={catalogName}
+                completions={[...catalogItems.map((item) => quoteRelation(item.name)), ...catalogColumns]} />
             </Suspense>
             <Space>
-              <Button type="primary" disabled={!sql.trim()} loading={loading} onClick={() => void submit()}>{en ? "Run query" : "运行查询"}</Button>
+              <Button type="primary" disabled={!sql.trim() || active(query)} loading={loading} onClick={() => void submit()}>{en ? "Run query" : "运行查询"}</Button>
               {query && active(query) && <Button onClick={() => void request(`/queries/${query.id}/cancel`, jsonBody("POST", {})).catch(notify)}>{en ? "Cancel query" : "取消查询"}</Button>}
             </Space>
           </Space>
@@ -337,43 +541,87 @@ export default function SqlPage() {
           <Tabs activeKey={tab} onChange={setTab} items={[
             { key: "result", label: en ? "Results" : "查询结果", children: result },
             { key: "history", label: en ? "History" : "查询历史", children: <>
-              <Table rowKey="id" size="small" dataSource={history} loading={historyBusy} pagination={false} scroll={{ x: "max-content" }}
-              expandable={{ expandedRowRender: (item) => <HistoryStatement id={item.id} en={en} /> }}
+              <Space className="sql-history-filters" wrap>
+                <Input.Search allowClear placeholder={en ? "Search SQL, objects or errors" : "搜索 SQL、对象或错误"}
+                  onSearch={(value) => { setHistoryQ(value); setHistoryPage(1); }} maxLength={256} />
+                <Select mode="multiple" allowClear placeholder={en ? "Status" : "状态"} value={historyStates}
+                  options={Object.entries(stateLabels).map(([value, label]) => ({ value, label }))}
+                  onChange={(value) => { setHistoryStates(value); setHistoryPage(1); }} />
+                <Select allowClear placeholder={en ? "Type" : "类型"} value={historyType || undefined}
+                  options={types.map((value) => ({ value, label: value }))}
+                  onChange={(value) => { setHistoryType(value ?? ""); setHistoryPage(1); }} />
+                <Select allowClear placeholder={en ? "Submitted within" : "提交时间范围"} value={historyWindow || undefined}
+                  options={[1, 24, 168, 720].map((value) => ({ value, label: value === 1 ? (en ? "Last hour" : "近 1 小时") : (en ? `Last ${value / 24} days` : `近 ${value / 24} 天`) }))}
+                  onChange={(value) => { setHistoryWindow(value ?? 0); setHistoryPage(1); }} />
+                {manager && <Select value={historyScope} onChange={(value) => { setHistoryScope(value); setHistoryPage(1); }}
+                  options={[{ value: "mine", label: en ? "My queries" : "我的查询" }, { value: "tenant", label: en ? "Tenant queries" : "本租户查询" }]} />}
+                <Button onClick={() => setRefreshHistory((value) => value + 1)}>{en ? "Refresh" : "刷新"}</Button>
+              </Space>
+              <Table rowKey="id" size="small" dataSource={history} loading={historyBusy} scroll={{ x: 1030 }}
+              pagination={{ current: historyPage, pageSize: historySize, total: historyTotal, showSizeChanger: true,
+                pageSizeOptions: [10, 20, 50], onChange: (next, size) => {
+                  setHistoryPage(size === historySize ? next : 1);
+                  setHistorySize(size);
+                } }}
+              expandable={{ expandedRowRender: (item) => <HistoryStatement id={item.id} en={en} onLoad={(text) => addSheet(text)} /> }}
               columns={[
-                { title: en ? "Submitted" : "提交时间", render: (_, item) => formatTimestamp(item.createdAt) },
-                { title: tableLabel, render: (_, item) => [item.writeTable, ...(item.tables ?? [])].filter(Boolean).join(", ") },
-                { title: en ? "Status" : "状态", render: (_, item) => <>{stateTag(item)}{expired(item) && <Tag color="gold">{expiredLabel}</Tag>}</> },
-                { title: en ? "Query" : "查询", render: (_, item) => <Button type="link" onClick={() => { setQueryID(item.id); setTab("result"); }}>{en ? "Open" : "打开"}</Button> },
+                { title: "SQL", width: 310, render: (_, item) => <>
+                  {item.statementType && <Tag color={typeColors[item.statementType]}>{item.statementType}{item.statementType === "SCRIPT" && ` · ${item.statementCount}`}</Tag>}
+                  <Tooltip title={item.statementPreview}><code className="sql-statement-preview">{item.statementPreview || "—"}</code></Tooltip>
+                </> },
+                { title: en ? "Objects" : "目标对象", width: 190, render: (_, item) => {
+                  const objects = item.targetResources ?? [item.writeTable, ...(item.tables ?? [])].filter((value): value is string => !!value);
+                  return <Tooltip title={objects.join("\n")}><div className="sql-history-objects">{objects.slice(0, 2).map((name) => <Tag key={name}>{name}</Tag>)}
+                    {objects.length > 2 && <Tag>+{objects.length - 2}</Tag>}</div></Tooltip>;
+                } },
+                { title: en ? "Status" : "状态", width: 180, render: (_, item) => <>{stateTag(item)}{expired(item) && <Tag color="gold">{expiredLabel}</Tag>}
+                  {item.errorSummary && item.state === "failed" && <Typography.Text type="danger" className="sql-history-error"
+                    ellipsis={{ tooltip: [item.errorClass, item.errorSummary].filter(Boolean).join(" · ") }}>{item.errorSummary}</Typography.Text>}</> },
+                { title: en ? "Rows · duration" : "行数与耗时", width: 117, render: (_, item) => `${item.rowCount.toLocaleString(locale)} · ${item.durationMs === undefined ? "—" : duration(item.durationMs)}` },
+                { title: en ? "Submitted" : "提交时间", width: 163, render: (_, item) => <>{formatTimestamp(item.createdAt)}
+                  {historyScope === "tenant" && <div>{item.actorName}</div>}</> },
+                { title: en ? "Actions" : "操作", width: 160, render: (_, item) => <Space wrap size={0}>
+                  <Button type="link" size="small" onClick={() => { setQueryID(item.id); setTab("result"); }}>{en ? "Open" : "打开"}</Button>
+                  <Button type="link" size="small" onClick={() => void request<{ sql: string }>(`/queries/${item.id}/statement`)
+                    .then(({ sql: text }) => { if (text) addSheet(text); }).catch(notify)}>{en ? "Edit SQL" : "载入"}</Button>
+                  <Button type="link" size="small" onClick={() => void request<{ sql: string }>(`/queries/${item.id}/statement`)
+                    .then(({ sql: text }) => { if (text) return navigator.clipboard.writeText(text); }).catch(notify)}>{en ? "Copy" : "复制"}</Button>
+                </Space> },
               ]}
               />
-              <Space className="sql-history-pagination">
-                <Button disabled={historyBusy || historyPage === 1} onClick={() => setHistoryPage(historyPage - 1)}>{en ? "Previous" : "上一页"}</Button>
-                <Typography.Text>{historyPage}</Typography.Text>
-                <Button disabled={historyBusy || !historyHasNext} onClick={() => setHistoryPage(historyPage + 1)}>{en ? "Next" : "下一页"}</Button>
-              </Space>
             </> },
-            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} onGenerate={(statement) => { setSql(statement); setTab("result"); }} /> },
+            { key: "catalog", label: en ? "Catalog changes" : "目录操作", children: <CatalogChanges en={en} catalogName={catalogName} onGenerate={(statement) => { setSql(statement); setTab("result"); }} /> },
             ...(manager ? [{ key: "grants", label: en ? "Table grants" : "表授权", children: <>
               <Space wrap className="sql-grant-form">
                 <Select showSearch optionFilterProp="label" placeholder={en ? "Select a user" : "选择用户"}
                   value={grantUser} onChange={setGrantUser} options={grants.users.map(({ id, name, tenant }) => ({ value: id, label: `${name} (${tenant})` }))} />
                 <Select value={grantScope} onChange={(value) => {
                   setGrantScope(value);
-                  if (value === "catalog") setGrantTable("polaris");
-                  setGrantActions((old) => old.filter((action) => availablePrivilege(value, action)));
+                  setGrantTable(value === "catalog" ? catalogName : "");
+                  setPinUUID(false);
+                  setGrantActions(selectPreset(grantPreset, value));
                 }} options={[{ value: "table", label: tableLabel }, { value: "view", label: en ? "View" : "视图" },
                   { value: "namespace", label: en ? "Namespace" : "命名空间" },
                   ...(grants.catalogAdmin ? [{ value: "catalog", label: en ? "Catalog" : "目录" }] : [])]} />
-                <Input aria-label={en ? "Qualified resource" : "资源全名"} placeholder={grantScope === "namespace" ? "polaris.namespace" : "polaris.namespace." + grantScope}
-                  disabled={grantScope === "catalog"} value={grantTable} onChange={(event) => setGrantTable(event.target.value)} />
-                <Select mode="multiple" value={grantActions} onChange={setGrantActions}
-                  aria-label={en ? "Privileges" : "权限"}
-                  options={levels.filter((action) => availablePrivilege(grantScope, action))
-                    .map((value) => ({ value, label: privilegeLabels[value][en ? 0 : 1] }))} />
+                <Select showSearch optionFilterProp="label" aria-label={en ? "Catalog resource" : "目录资源"}
+                  placeholder={en ? "Expand the catalog to find resources" : "展开目录以加载资源"}
+                  disabled={grantScope === "catalog"} value={grantTable || undefined} onChange={setGrantTable}
+                  options={[...new Set([...catalogItems.filter((item) => item.kind === grantScope).map((item) => item.name), ...(grantTable ? [grantTable] : [])])]
+                    .map((value) => ({ value, label: value }))} />
+                <Select value={grantPreset} onChange={(value) => { setGrantPreset(value); setGrantActions(selectPreset(value, grantScope)); }}
+                  options={(Object.keys(grantPresets) as Preset[]).map((value) => ({ value, label: presetLabels[value][en ? 0 : 1] }))} />
                 <Button type="primary" disabled={!grantUser || !grantTable.trim() || !grantActions.length} onClick={() => {
                   if (grantUser) void updateGrant("PUT", grantUser, grantScope, grantTable.trim(), grantActions);
                 }}>{en ? "Save grant" : "保存授权"}</Button>
               </Space>
+              <Collapse size="small" items={[{ key: "privileges", label: en ? "Advanced privileges" : "高级权限", children: <Space wrap>
+                <Select mode="multiple" className="sql-advanced-privileges" value={grantActions} onChange={setGrantActions}
+                  aria-label={en ? "Privileges" : "权限"} options={levels.filter((action) => availablePrivilege(grantScope, action))
+                    .map((value) => ({ value, label: privilegeLabels[value][en ? 0 : 1] }))} />
+                {(grantScope === "table" || grantScope === "view") && <Checkbox checked={pinUUID} onChange={(event) => setPinUUID(event.target.checked)}>
+                  {en ? "Pin to the current object UUID" : "绑定当前对象 UUID"}
+                </Checkbox>}
+              </Space> }]} />
               <Table rowKey={(item) => item.userId + ":" + item.scope + ":" + item.table} size="small" dataSource={grants.grants} scroll={{ x: "max-content" }}
                 pagination={{ pageSize: 10 }} columns={[
                   { title: en ? "User" : "用户", render: (_, item) => grants.users.find((user) => user.id === item.userId)?.name ?? item.userId },
@@ -381,7 +629,7 @@ export default function SqlPage() {
                   { title: en ? "Resource" : "资源", dataIndex: "table" },
                   { title: en ? "Privileges" : "权限", render: (_, item) => item.actions.map((action) => privilegeLabels[action as keyof typeof privilegeLabels]?.[en ? 0 : 1] ?? action).join(", ") },
                   { title: en ? "Actions" : "操作", render: (_, item) => (item.scope !== "catalog" || grants.catalogAdmin) && <Space>
-                    <Button type="link" onClick={() => { setGrantUser(item.userId); setGrantTable(item.table); setGrantScope(item.scope); setGrantActions(item.actions); }}>{en ? "Edit" : "编辑"}</Button>
+                    <Button type="link" onClick={() => { setGrantUser(item.userId); setGrantTable(item.table); setGrantScope(item.scope); setGrantActions(item.actions); setPinUUID(!!item.tableUuid); }}>{en ? "Edit" : "编辑"}</Button>
                     <Popconfirm title={en ? "Revoke this grant?" : "撤销该资源授权？"} onConfirm={() => updateGrant("DELETE", item.userId, item.scope, item.table, [])}>
                       <Button danger type="link">{en ? "Revoke" : "撤销"}</Button>
                     </Popconfirm>
@@ -395,14 +643,14 @@ export default function SqlPage() {
   </div>;
 }
 
-function CatalogChanges({ en, onGenerate }: { en: boolean; onGenerate: (statement: string) => void }) {
+function CatalogChanges({ en, catalogName, onGenerate }: { en: boolean; catalogName: string; onGenerate: (statement: string) => void }) {
   const [scope, setScope] = useState<"namespace" | "table">("namespace");
   const [operation, setOperation] = useState("create");
   const [name, setName] = useState("");
   const [comment, setComment] = useState("");
   const [fields, setFields] = useState("id BIGINT");
   const parts = name.trim().split(".");
-  const valid = parts[0] === "polaris" && parts.length >= (scope === "table" ? 3 : 2) && parts.length <= (scope === "table" ? 8 : 7) &&
+  const valid = parts[0] === catalogName && parts.length >= (scope === "table" ? 3 : 2) && parts.length <= (scope === "table" ? 8 : 7) &&
     parts.slice(1).every((part) => /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(part));
   function generate() {
     if (!valid) return;
@@ -430,7 +678,7 @@ function CatalogChanges({ en, onGenerate }: { en: boolean; onGenerate: (statemen
         { value: "delete", label: en ? "Remove from catalog" : "从目录移除" },
       ]} />
     </Space>
-    <Input aria-label={en ? "Qualified resource" : "资源全名"} placeholder={scope === "namespace" ? "polaris.namespace" : "polaris.namespace.table"} value={name} onChange={(event) => setName(event.target.value)} />
+    <Input aria-label={en ? "Qualified resource" : "资源全名"} placeholder={catalogName + (scope === "namespace" ? ".namespace" : ".namespace.table")} value={name} onChange={(event) => setName(event.target.value)} />
     {operation !== "delete" && <Input aria-label={en ? "Comment" : "备注"} placeholder={en ? "Comment" : "备注"} value={comment} onChange={(event) => setComment(event.target.value)} maxLength={1024} />}
     {operation === "create" && scope === "table" && <Input.TextArea aria-label={en ? "Columns (Spark SQL)" : "列定义（Spark SQL）"} value={fields} rows={4} onChange={(event) => setFields(event.target.value)} />}
     <Button type="primary" disabled={!valid || (operation === "create" && scope === "table" && !fields.trim())}

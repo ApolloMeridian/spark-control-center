@@ -19,7 +19,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	guard := exec.CommandContext(ctx, "java", "-Xms64m", "-Xmx256m", "-XX:ActiveProcessorCount=2",
+	guardContext, stopGuard := context.WithCancel(context.Background())
+	defer stopGuard()
+	guard := exec.CommandContext(guardContext, "java", "-Xms64m", "-Xmx256m", "-XX:ActiveProcessorCount=2",
 		"-cp", "/app/sql-guard.jar:/app/lib/*", "org.sparkconsole.SqlGuard")
 	if err := guard.Start(); err != nil {
 		log.Fatal("start Spark SQL parser")

@@ -16,17 +16,24 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"spark-control-center/object-storage/internal/storage"
 )
 
 const maxResponse = 8 << 20
 
 type clients struct {
-	http *http.Client
-	cfg  Config
+	http           *http.Client
+	cfg            Config
+	catalogMu      sync.Mutex
+	catalogRefresh singleflight.Group
+	cachedCatalog  catalogSession
+	catalogExpires time.Time
 }
 
 func newClients(cfg Config) (*clients, error) {
@@ -91,6 +98,7 @@ type statementPlan struct {
 	Operation     string            `json:"operation,omitempty"`
 	References    []auditReference  `json:"references,omitempty"`
 	Risks         []statementRisk   `json:"risks,omitempty"`
+	Rewrite       string            `json:"-"`
 }
 
 type auditReference struct {
@@ -112,6 +120,7 @@ func branchBase(alias string) (string, bool) {
 type statementTarget struct {
 	Type     string `json:"type"`
 	Resource string `json:"resource"`
+	UUID     string `json:"uuid,omitempty"`
 }
 
 type parseFailure struct {
@@ -131,9 +140,6 @@ func planningStatus(err error) int {
 }
 
 func (c *clients) parse(ctx context.Context, sql string, scope planningContext) (statementPlan, error) {
-	if strings.Contains(sql, "${") {
-		return statementPlan{}, parseFailure{status: 422, message: "SQL variable substitution is managed by the platform"}
-	}
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	temps := make([]string, 0, len(scope.tempViews))
@@ -142,6 +148,7 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 	}
 	raw, status, err := c.request(ctx, http.MethodPost, "http://127.0.0.1:18083/parse", "text/plain", strings.NewReader(sql), func(r *http.Request) {
 		r.Header.Set("X-Sql-Namespace", scope.namespace)
+		r.Header.Set("X-Sql-Catalog", c.cfg.catalogName())
 		r.Header.Set("X-Sql-Temp-Views", strings.Join(temps, ","))
 	})
 	if err != nil {
@@ -149,9 +156,16 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 	}
 	switch status {
 	case 400:
-		var position struct{ Line, Column int }
+		var position struct {
+			Line, Column int
+			Detail       string
+		}
 		_ = json.Unmarshal(raw, &position)
-		return statementPlan{}, parseFailure{status: 400, message: "Invalid Spark SQL syntax", line: position.Line, column: position.Column}
+		message := "Invalid Spark SQL syntax"
+		if position.Detail != "" {
+			message += ": " + limitText(redactDiagnostic(position.Detail), 300)
+		}
+		return statementPlan{}, parseFailure{status: 400, message: message, line: position.Line, column: position.Column}
 	case 422:
 		return statementPlan{}, parseFailure{status: 422, message: "SQL capability unavailable: " + string(raw)}
 	case 500:
@@ -164,11 +178,20 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 	kind, value, _ := strings.Cut(lines[0], "\t")
 	out := statementPlan{Kind: kind, Value: value, Access: []objectAccess{}}
 	if (kind != "query" && kind != "metadata" && kind != "command" && kind != "use" && kind != "temp") ||
-		(kind == "use" && value != "polaris" && !validNamespace(value)) || (kind == "temp" && !catalogName.MatchString(value)) || len(lines) > 105 {
+		(kind == "use" && (!c.cfg.ownsResource(value) || value != c.cfg.catalogName() && !validNamespace(value))) ||
+		(kind == "temp" && !catalogName.MatchString(value)) || len(lines) > 105 {
 		return statementPlan{}, errors.New("invalid parser response")
 	}
 	for _, line := range lines[1:] {
 		fields := strings.Split(line, "\t")
+		if len(fields) == 2 && fields[0] == "rewrite" && out.Rewrite == "" {
+			raw, err := base64.StdEncoding.DecodeString(fields[1])
+			if err != nil || len(raw) == 0 || len(raw) > 32768 {
+				return statementPlan{}, errors.New("invalid parser rewrite")
+			}
+			out.Rewrite = string(raw)
+			continue
+		}
 		if len(fields) == 2 && fields[0] == "statement" && userName.MatchString(fields[1]) && out.StatementType == "" {
 			out.StatementType = fields[1]
 			continue
@@ -180,9 +203,12 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 		if len(fields) != 3 {
 			return statementPlan{}, errors.New("invalid parser response")
 		}
+		if fields[0] != "reference" && fields[0] != "temp" && !c.cfg.ownsResource(fields[2]) {
+			return statementPlan{}, errors.New("parser returned a resource outside the configured catalog")
+		}
 		if fields[0] == "risk" {
 			risk := statementRisk{Kind: fields[1], Resource: fields[2]}
-			if !validRisk(risk) || len(out.Risks) != 0 {
+			if !validRisk(risk) || len(out.Risks) >= 8 || slices.Contains(out.Risks, risk) {
 				return statementPlan{}, errors.New("invalid parser risk")
 			}
 			out.Risks = append(out.Risks, risk)
@@ -198,7 +224,7 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 				if !validNamespace(fields[2]) {
 					return statementPlan{}, errors.New("invalid parser namespace target")
 				}
-			case "table", "view", "renameFrom", "renameTo":
+			case "table", "view", "renameFrom", "renameTo", "replace", "replaceOrCreate":
 				if !validTable(fields[2]) {
 					return statementPlan{}, errors.New("invalid parser table target")
 				}
@@ -242,12 +268,14 @@ func (c *clients) parse(ctx context.Context, sql string, scope planningContext) 
 		out.Access = append(out.Access, objectAccess{Scope: fields[0], Action: fields[1], Resource: fields[2]})
 	}
 	if out.StatementType == "CallStatement" {
-		if out.Operation == "remove_orphan_files" && !c.cfg.EnableOrphanFiles {
-			return out, parseFailure{status: 422, message: "SQL capability unavailable: orphan file maintenance is disabled"}
-		}
 		if _, err := out.procedureBinding(); err != nil {
 			return statementPlan{}, err
 		}
+		if out.Access[0].Action == "deleteOrphanFiles" && !c.cfg.EnableOrphanFiles {
+			return out, parseFailure{status: 422, message: "SQL capability unavailable: orphan file deletion is disabled; use dry_run => true to preview"}
+		}
+	} else if out.Rewrite != "" && out.StatementType != "ShowCatalogs" && out.StatementType != "ShowCurrentNamespace" {
+		return statementPlan{}, errors.New("unexpected parser rewrite")
 	}
 	return out, nil
 }
@@ -260,7 +288,7 @@ func (plan statementPlan) procedureBinding() (string, error) {
 		plan.Access[0].Scope != "table" || !validTable(plan.Access[0].Resource) {
 		return "", errors.New("invalid Iceberg procedure binding")
 	}
-	return plan.Operation + "@" + strings.TrimPrefix(plan.Access[0].Resource, "polaris."), nil
+	return plan.Operation + "@" + withoutCatalog(plan.Access[0].Resource), nil
 }
 
 type catalogSession struct {
@@ -279,15 +307,49 @@ func isCatalogNotFound(err error) bool {
 }
 
 func (c *clients) catalog(ctx context.Context) (catalogSession, error) {
+	c.catalogMu.Lock()
+	cached, valid := c.cachedCatalog, time.Now().Before(c.catalogExpires)
+	c.catalogMu.Unlock()
+	if valid {
+		return cached, nil
+	}
+	result := c.catalogRefresh.DoChan("polaris", func() (any, error) {
+		c.catalogMu.Lock()
+		cached, valid := c.cachedCatalog, time.Now().Before(c.catalogExpires)
+		c.catalogMu.Unlock()
+		if valid {
+			return cached, nil
+		}
+		refresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		current, expiry, err := c.refreshCatalog(refresh)
+		if err == nil {
+			c.catalogMu.Lock()
+			c.cachedCatalog, c.catalogExpires = current, expiry
+			c.catalogMu.Unlock()
+		}
+		return current, err
+	})
+	select {
+	case <-ctx.Done():
+		return catalogSession{}, ctx.Err()
+	case answer := <-result:
+		return answer.Val.(catalogSession), answer.Err
+	}
+}
+
+func (c *clients) refreshCatalog(ctx context.Context) (catalogSession, time.Time, error) {
 	fail := errors.New("Polaris principal or catalog is unavailable")
+	issued := time.Now()
 	resp, status, err := c.request(ctx, http.MethodPost, c.cfg.Polaris+"/v1/oauth/tokens", "application/x-www-form-urlencoded",
 		strings.NewReader(url.Values{"grant_type": {"client_credentials"}, "client_id": {c.cfg.PolarisID}, "client_secret": {c.cfg.PolarisSecret}, "scope": {"PRINCIPAL_ROLE:" + c.cfg.PolarisRole}}.Encode()),
 		func(r *http.Request) { r.Header.Set("Polaris-Realm", c.cfg.Realm) })
 	var token struct {
 		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err != nil || status != 200 || json.Unmarshal(resp, &token) != nil || token.AccessToken == "" {
-		return catalogSession{}, fail
+		return catalogSession{}, time.Time{}, fail
 	}
 	s := catalogSession{client: c, token: token.AccessToken}
 	var config struct {
@@ -295,7 +357,7 @@ func (c *clients) catalog(ctx context.Context) (catalogSession, error) {
 		Defaults  map[string]string `json:"defaults"`
 	}
 	if err := s.get(ctx, "/v1/config?"+url.Values{"warehouse": {c.cfg.Warehouse}}.Encode(), &config); err != nil {
-		return catalogSession{}, fail
+		return catalogSession{}, time.Time{}, fail
 	}
 	s.prefix = config.Overrides["prefix"]
 	if s.prefix == "" {
@@ -305,9 +367,11 @@ func (c *clients) catalog(ctx context.Context) (catalogSession, error) {
 		s.prefix = c.cfg.Warehouse
 	}
 	if !userName.MatchString(s.prefix) {
-		return catalogSession{}, fail
+		return catalogSession{}, time.Time{}, fail
 	}
-	return s, nil
+	lifetime := time.Duration(min(token.ExpiresIn, 86400)) * time.Second
+	expiry := issued.Add(lifetime - min(time.Minute, lifetime/4))
+	return s, expiry, nil
 }
 
 func (s catalogSession) get(ctx context.Context, endpoint string, out any) error {
@@ -346,22 +410,25 @@ type TableInfo struct {
 	Schemas           []struct {
 		ID     int `json:"schema-id"`
 		Fields []struct {
+			ID       int             `json:"id"`
 			Name     string          `json:"name"`
 			Type     json.RawMessage `json:"type"`
 			Required bool            `json:"required"`
+			Doc      string          `json:"doc"`
 		} `json:"fields"`
 	} `json:"schemas"`
 	PartitionSpecs []struct {
 		ID     int `json:"spec-id"`
 		Fields []struct {
 			Name      string `json:"name"`
+			SourceID  int    `json:"source-id"`
 			Transform string `json:"transform"`
 		} `json:"fields"`
 	} `json:"partition-specs"`
 }
 
 func (s catalogSession) table(ctx context.Context, name string) (TableInfo, error) {
-	if !validTable(name) {
+	if !validTable(name) || !s.client.cfg.ownsResource(name) {
 		return TableInfo{}, errors.New("invalid catalog identifier")
 	}
 	var out struct {
@@ -390,6 +457,9 @@ func (c *clients) engine(ctx context.Context, p Profile, method, endpoint string
 	raw, status, err := c.request(ctx, method, c.cfg.Kyuubi+"/api/v1"+endpoint, "application/json", body,
 		func(r *http.Request) { r.SetBasicAuth(p.KyuubiUser, c.engineToken(p.KyuubiUser, time.Now())) })
 	if err != nil || status/100 != 2 {
+		if ctx.Err() != nil {
+			return status, ctx.Err()
+		}
 		return status, fmt.Errorf("Kyuubi request failed (%d)", status)
 	}
 	if output != nil && json.Unmarshal(raw, output) != nil {

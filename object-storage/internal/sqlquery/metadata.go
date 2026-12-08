@@ -90,7 +90,7 @@ func (s *Server) tableMetadata(w http.ResponseWriter, r *http.Request, x user, m
 		Metadata icebergMetadata `json:"metadata"`
 	}
 	name := r.URL.Query().Get("name")
-	if !validTable(name) {
+	if !validTable(name) || !s.cfg.ownsResource(name) {
 		reply(w, 400, nil, "invalid table")
 		return result.Metadata, false
 	}

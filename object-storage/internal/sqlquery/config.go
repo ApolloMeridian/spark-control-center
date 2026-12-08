@@ -24,10 +24,12 @@ type BootstrapUser struct {
 
 type Config struct {
 	Database, Kyuubi, Polaris, Realm, Warehouse, CAFile           string
+	CatalogAlias                                                  string
 	SigningKey, StorageURL, PolarisID, PolarisSecret, PolarisRole string
 	Bootstrap                                                     []BootstrapUser
 	MaxRows, MaxBytes, Workers                                    int
 	MetadataBytes                                                 int
+	MetadataConcurrency, PerUser                                  int
 	Timeout, Retention, HistoryRetention, AuditRetention          time.Duration
 	EnableOrphanFiles                                             bool
 }
@@ -50,6 +52,10 @@ func LoadConfig() (Config, error) {
 		Kyuubi: strings.TrimRight(env("SQL_KYUUBI_URL"), "/"), Polaris: strings.TrimRight(env("SQL_POLARIS_URL"), "/"),
 		Realm: env("SQL_POLARIS_REALM"), Warehouse: env("SQL_POLARIS_WAREHOUSE"), CAFile: env("SQL_CA_FILE"),
 		PolarisID: env("SQL_POLARIS_CLIENT_ID"), PolarisSecret: env("SQL_POLARIS_CLIENT_SECRET"), PolarisRole: env("SQL_POLARIS_ROLE"),
+		CatalogAlias: env("SQL_CATALOG_NAME"),
+	}
+	if !validCatalogAlias(cfg.catalogName()) {
+		return cfg, errors.New("invalid SQL_CATALOG_NAME")
 	}
 	switch env("SQL_ENABLE_ORPHAN_FILES") {
 	case "true":
@@ -100,6 +106,20 @@ func LoadConfig() (Config, error) {
 		*setting.value = n
 	}
 	cfg.MetadataBytes = 32 << 20
+	cfg.MetadataConcurrency, cfg.PerUser = 16, 3
+	for _, setting := range []struct {
+		key   string
+		value *int
+		max   int
+	}{{"SQL_METADATA_CONCURRENCY", &cfg.MetadataConcurrency, 32}, {"SQL_PER_USER_CONCURRENCY", &cfg.PerUser, 8}} {
+		if raw := env(setting.key); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > setting.max {
+				return cfg, fmt.Errorf("invalid %s", setting.key)
+			}
+			*setting.value = n
+		}
+	}
 	if raw := env("SQL_METADATA_MAX_BYTES"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 8<<20 || n > 128<<20 {
@@ -133,6 +153,27 @@ func LoadConfig() (Config, error) {
 	return cfg, nil
 }
 
+func validCatalogAlias(name string) bool {
+	return safeName.MatchString(name) && name != "spark_catalog" && name != "global_temp" && name != "system"
+}
+
+func (c Config) catalogName() string {
+	if c.CatalogAlias == "" {
+		return "polaris"
+	}
+	return c.CatalogAlias
+}
+
+func (c Config) ownsResource(resource string) bool {
+	name, _, _ := strings.Cut(resource, ".")
+	return name == c.catalogName()
+}
+
+func withoutCatalog(resource string) string {
+	_, name, _ := strings.Cut(resource, ".")
+	return name
+}
+
 func retentionDuration(value string) (time.Duration, error) {
 	if raw, ok := strings.CutSuffix(value, "d"); ok {
 		days, err := strconv.ParseUint(raw, 10, 16)
@@ -146,7 +187,7 @@ func retentionDuration(value string) (time.Duration, error) {
 
 func validTable(name string) bool {
 	parts := strings.Split(name, ".")
-	if len(parts) < 3 || len(parts) > 8 || parts[0] != "polaris" {
+	if len(parts) < 3 || len(parts) > 8 || !validCatalogAlias(parts[0]) {
 		return false
 	}
 	if len(parts) > 3 {

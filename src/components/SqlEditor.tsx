@@ -15,14 +15,23 @@ interface SqlEditorProps {
   value: string;
   onChange: (sql: string) => void;
   onRun: () => void;
+  completions?: string[];
+  catalogName?: string;
 }
 
-const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor({ value, onChange, onRun }, ref) {
+const maintenanceSnippets = [
+  ["rewrite_data_files", 'table => \'${1:namespace.table}\', strategy => \'${2:binpack}\''],
+  ["rewrite_manifests", 'table => \'${1:namespace.table}\''],
+  ["expire_snapshots", 'table => \'${1:namespace.table}\', retain_last => ${2:2}'],
+  ["remove_orphan_files", 'table => \'${1:namespace.table}\', dry_run => true'],
+];
+
+const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor({ value, onChange, onRun, completions, catalogName = "polaris" }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const instance = useRef<monaco.editor.IStandaloneCodeEditor>();
   const submitted = useRef<{ version: number; line: number; column: number }>();
-  const current = useRef({ value, onChange, onRun });
-  current.current = { value, onChange, onRun };
+  const current = useRef({ value, onChange, onRun, completions, catalogName });
+  current.current = { value, onChange, onRun, completions, catalogName };
 
   useImperativeHandle(ref, () => ({
     executionText() {
@@ -74,10 +83,29 @@ const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor
       monaco.editor.setModelMarkers(model, "spark-sql", []);
       current.current.onChange(model.getValue());
     });
+    const autocomplete = monaco.languages.registerCompletionItemProvider("sql", {
+      provideCompletionItems(candidate, position) {
+        if (candidate !== model) return { suggestions: [] };
+        const word = model.getWordUntilPosition(position);
+        const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
+        return { suggestions: [
+          ...[...new Set(current.current.completions ?? [])].slice(0, 3000).map((name) => ({
+            label: name, kind: monaco.languages.CompletionItemKind.Field, insertText: name, range,
+            filterText: name.replaceAll("`", ""),
+          })),
+          ...maintenanceSnippets.map(([procedure, args]) => ({
+            label: `CALL ${current.current.catalogName}.system.${procedure}`, kind: monaco.languages.CompletionItemKind.Snippet,
+            insertText: `CALL ${current.current.catalogName}.system.${procedure}(${args});`, range,
+            insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          })),
+        ] };
+      },
+    });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => current.current.onRun());
     return () => {
       instance.current = undefined;
       listener.dispose();
+      autocomplete.dispose();
       editor.dispose();
       model.dispose();
     };

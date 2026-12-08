@@ -19,7 +19,7 @@ apiVersion: v2
 name: kyuubi
 description: A Helm chart for Kyuubi server
 type: application
-version: 0.1.0-scc.1.6.3
+version: 0.1.0-scc.1.6.3-dev1
 appVersion: "1.11.1"
 home: https://kyuubi.apache.org
 icon: https://raw.githubusercontent.com/apache/kyuubi/master/docs/imgs/logo.png

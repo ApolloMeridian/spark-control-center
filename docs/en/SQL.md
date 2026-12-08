@@ -13,7 +13,10 @@ Set `sql.catalog.credentialsSecret` to a Secret with the scoped Polaris client I
 | Helm value | Default | Effect |
 | --- | --- | --- |
 | `sql.limits.resultTTL` | `1h` | Each statement's result expires after completion. Use durations such as `30s`, `10m`, `4h`, or `1d`. |
-| `sql.history.retention` | `30d` | Run history and original SQL text. Expand a row to read its SQL. |
+| `sql.catalog.name` | `polaris` | Spark catalog alias. Match `spark.sql.defaultCatalog` and `spark.sql.catalog.<name>` in dedicated Kyuubi. |
+| `sql.replicaCount` | `1` | SQL gateway replicas with rolling updates. |
+| `sql.limits.workers` / `perUserConcurrency` / `metadataConcurrency` | `4` / `3` / `16` | Concurrent runs cluster-wide, runs per user, and metadata requests per replica. |
+| `sql.history.retention` | `30d` | Run history, original SQL, and redacted operation logs. |
 | `sql.audit.retention` | `90d` | SQL audit entries. |
 
 Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. The gateway removes expired pages in the background through the storage service and retries failed deletes. Keep the SQL gateway and storage service running until their pending cleanup has finished.
@@ -23,18 +26,18 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.3)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3.jar
+guard_container=$(docker create spark-control-center-sql:1.6.3-dev1)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev1.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.3.jar \
+mc cp ./spark-console-sql-guard-1.6.3-dev1.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev1.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -47,7 +50,7 @@ Queries use one configured Polaris catalog. Both `analytics.orders` and `polaris
 
 Run query and `Ctrl+Enter` (`⌘+Enter` on macOS) execute the editor selection when present. With an empty selection, they execute the full editor contents. Iceberg metadata tables such as `files`, `snapshots`, and `history` use names like `polaris.namespace.table.files` and require both `read` and `metadataRead` on the base table.
 
-Grant access at the catalog, namespace, table, or view level. Namespace grants apply to objects in that namespace. Assign nested namespaces individually. Table and view grants follow the object identity and its name. Regrant access after a same-name replacement. View queries require access to the view and the objects it reads.
+Grant access at the catalog, namespace, table, or view level. Namespace grants apply to objects in that namespace. Assign nested namespaces individually. Select Reader, Editor, Maintainer, or Owner and adjust individual privileges as needed. New table and view grants match the name by default. The UUID option binds the current object, and existing UUID-pinned grants keep their bindings. The Driver checks each execution against the resolved object identity. View queries require access to the view and the objects it reads.
 
 The legacy `write` action continues to grant append. Grant overwrite, row update, row delete, merge, catalog removal, and purge separately. For `DROP TABLE ... PURGE`, also enable the operation in Polaris and authorize the service principal to purge. Use ordinary `DROP TABLE` to remove the catalog entry while retaining data.
 
@@ -57,13 +60,14 @@ Statement audit events include the target, authorization scope, statement finger
 
 Managed grants and recorded expiry times from `1.6.0-patch` carry forward using the same PostgreSQL database and Polaris configuration. For upgrades from the original `1.6.0`, regrant access to the new managed catalog.
 
-## Upgrade to 1.6.2
+## Upgrade to 1.6.3-dev1
 
-- Deploy the SQL gateway and Driver Guard JAR together and restart the dedicated Kyuubi engines. The gateway checks for Driver Guard v5 and uses v2 signed execution tickets.
+- Deploy the SQL gateway and Driver Guard v6 together and restart the dedicated Kyuubi engines. A single signed handshake verifies the session, catalog, and execution settings.
 - `INSERT OVERWRITE` uses Spark's dynamic partition overwrite mode. On partitioned tables it replaces the partitions present in the input. Whole-table overwrite remains possible on unpartitioned tables. Every overwrite requires confirmation.
-- Orphan-file preview and deletion are disabled by default. To enable both, set `sql.policy.enableOrphanFiles: true`. Preview and deletion require separate privileges, and deletion requires confirmation.
+- Orphan previews are available with the `previewOrphanFiles` grant. Physical deletion requires `sql.policy.enableOrphanFiles`, the `deleteOrphanFiles` grant, and confirmation.
 - Before queuing a script, the gateway checks the syntax and allowed operations of each statement. During execution it rechecks table identity and permissions. A failure stops subsequent statements and preserves committed changes.
-- The catalog form generates SQL in the editor. Review it and select **Run query** to apply the change. The deprecated `POST /v1/sql/catalog` endpoint remains available to existing API clients in this version.
+- The catalog form and sidebar generate DDL and maintenance SQL in the editor. History supports keyword, state, operation type, and time filters. SQL managers can review their tenant's history. Result data remains subject to the submitting user's current grants.
+- Worksheets retain drafts in the browser by user and tenant. Saved SQL scripts use PostgreSQL. Failed runs show a bounded, redacted excerpt from their Kyuubi operation log.
 
 ## Iceberg maintenance SQL and permissions
 
@@ -75,7 +79,8 @@ The following actions are Spark Control Center grants. Polaris independently aut
 | --- | --- | --- |
 | `SELECT`, `EXPLAIN SELECT`, `DESCRIBE QUERY SELECT` | Source relation `read` | Views also require access to their dependencies. `SHOW SYSTEM FUNCTIONS` lists built-ins. |
 | `SHOW CREATE TABLE`, `DESCRIBE TABLE`, `SHOW TBLPROPERTIES` | Object `metadataRead` | Iceberg metadata relations also require base-table `read`. |
-| `CREATE TABLE`, CTAS, create view or namespace | Parent `create` and source `read` | Use managed Iceberg tables. Table creation supports format v1 and v2. |
+| `CREATE TABLE`, CTAS, create view or namespace | Parent `create` and source `read` | Use managed Iceberg tables. Table creation supports formats v1, v2, and v3. |
+| `CREATE OR REPLACE TABLE`, `REPLACE TABLE` | Parent `create`, existing table `overwrite` and `metadataWrite`, and source `read` | Replacing an existing table requires confirmation. The Driver checks the UUID in the staged transaction. |
 | `INSERT INTO`, `INSERT OVERWRITE` | Table `write` or `overwrite` and source `read` | Use hidden Iceberg partitioning or specify static values for identity partition columns. Spark validates the partition spec. |
 | `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE TABLE` | Table `update`, `deleteRows`, `merge`, `deleteRows` | Subqueries and MERGE source tables require `read`. TRUNCATE removes current rows and preserves the table and its history. |
 | Column or property changes, partition-field evolution, write ordering, identifier fields | Table `metadataWrite` | Editing snapshot retention also requires `expireSnapshots`. |
@@ -84,10 +89,10 @@ The following actions are Spark Control Center grants. Polaris independently aut
 | `REFRESH TABLE` | Object `metadataRead` | Refreshes the current engine's catalog entry. |
 | Rename table or view | Source `metadataWrite` and destination namespace `create` | The destination name must be unoccupied. |
 | Drop table, purge, drop view or empty namespace | Object `delete` or table `purge` | Polaris must support the purge operation. |
-| `rewrite_data_files`, `rewrite_position_delete_files` | Table `rewriteDataFiles` | Literal `options` can set `rewrite-all` or `min-input-files`. |
-| `CALL polaris.system.rewrite_manifests('db.tbl')` | Table `rewriteManifests` | Optional nonnegative named `spec_id`. |
-| `CALL polaris.system.expire_snapshots(table => 'db.tbl', stream_results => true)` | Table `expireSnapshots` | Physically removes files reachable only from expired snapshots. Optional positive `retain_last`. |
-| `remove_orphan_files(table => 'db.tbl', dry_run => true, prefix_listing => true)` | Table `previewOrphanFiles` | Reports candidates through Iceberg FileIO. |
+| `rewrite_data_files`, `rewrite_position_delete_files` | Table `rewriteDataFiles` | Accepts `where` and validated `options`. Data-file rewriting also accepts `strategy` and `sort_order`. |
+| `CALL polaris.system.rewrite_manifests('db.tbl')` | Table `rewriteManifests` | Accepts `use_caching` and `spec_id`. |
+| `CALL polaris.system.expire_snapshots(table => 'db.tbl')` | Table `expireSnapshots` | The gateway defaults `stream_results` to true. Requires confirmation. |
+| `remove_orphan_files(table => 'db.tbl', dry_run => true)` | Table `previewOrphanFiles` | The gateway defaults `prefix_listing` to true and reports candidates through Iceberg FileIO. |
 | `remove_orphan_files(table => 'db.tbl', dry_run => false, prefix_listing => true)` | Table `deleteOrphanFiles` | Uses the Iceberg default age threshold and the managed table's location. |
 | `VERSION AS OF`, `TIMESTAMP AS OF`, read `table.branch_name` | Table `read` and `snapshotRead` | Accepts a snapshot ID, branch or tag, or literal timestamp. |
 | `ancestors_of` | Table `snapshotRead` | Lists ancestors of the specified or current snapshot. |
@@ -101,15 +106,15 @@ Audit records include the Iceberg operation, requested references or snapshots, 
 
 Submission errors distinguish syntax (400), platform capability (422), authorization (403), required risk confirmation (409) and parser failure or unavailability (503). The editor marks syntax errors using the reported line and column when available. The API accepts the listed risks through `acknowledgedRisks`, using `statement:kind:resource` values. Confirmed risks are recorded in the SQL audit. These responses omit SQL text and upstream stack traces.
 
-Within a single script, `SET` and `RESET` accept `spark.sql.shuffle.partitions` (1–4000), `spark.sql.adaptive.enabled`, `spark.sql.adaptive.coalescePartitions.enabled` and `spark.sql.ansi.enabled` (Boolean values). `SET key` reads an allowed setting. Settings use exact key names and apply only to the current run's session.
+Within a script, `SET` supports shuffle, AQE, time zone, ANSI, Iceberg write settings, and WAP. You can restate dynamic partition overwrite. WAP branch writes require `branchWrite`. Settings use exact key names and apply to the current run's session.
 
 Open a table in the metadata sidebar to view its format, current snapshot and available record count. **Show snapshots** loads 50 snapshots per page in reverse chronological order. The metadata API also exposes schema, partition and sort evolution. All three endpoints require `metadataRead` and check table identity. `sql.limits.metadataBytes` limits the Polaris response to 32 MiB by default. API responses are capped at 512 KiB. Credential-related property values are redacted.
 
 ### Platform-managed operations
 
 - Implicit schema evolution is disabled. Use `ALTER TABLE` under `metadataWrite` before a regular MERGE under `merge`.
-- `CREATE OR REPLACE TABLE` and `REPLACE TABLE` are disabled. Atomic replacement changes table data and schema and needs separate authorization and identity checks. Use `CREATE TABLE IF NOT EXISTS` or `INSERT OVERWRITE` as appropriate.
 - For `CREATE TABLE LIKE`, review `SHOW CREATE TABLE` output and edit the target. `ANALYZE TABLE` is unavailable for managed Iceberg V2 tables. Query `.files` or `.partitions` for operational statistics. These queries leave Spark optimizer statistics unchanged.
-- Dynamic `PARTITION (column)` without a value, `REPLACE WHERE`, format upgrades, arbitrary locations, unlisted settings and external UDFs are denied. The platform handles external import, registration and migration, clones that share source files, and CDC views separately.
+- In Spark 3.5, use a CTE with `ROW_NUMBER()` and an outer `WHERE` to filter a window result. Iceberg 1.10.2 exposes no `dry_run` argument on `expire_snapshots` and no `sort_by` argument on `rewrite_manifests`. Its Spark 3.5 adapter cannot persist Iceberg v3 column defaults through SQL.
+- Format upgrades require `metadataWrite` and confirmation. Platform operators manage storage locations, credential properties, and external UDFs. Use a dedicated process for external import, registration, migration, clones that share source files, and CDC views.
 
 See the upstream [Iceberg 1.10.2 DDL](https://iceberg.apache.org/docs/1.10.2/spark-ddl/), [writes](https://iceberg.apache.org/docs/1.10.2/spark-writes/), [maintenance procedures](https://iceberg.apache.org/docs/1.10.2/spark-procedures/) and [Polaris 1.6.0](https://polaris.apache.org/releases/1.6.0/) documentation.

@@ -24,6 +24,22 @@ ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS ordinal integer NOT NUL
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS statement_count integer NOT NULL DEFAULT 1;
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS policy_version text NOT NULL DEFAULT '';
 ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS acknowledged_risks text[] NOT NULL DEFAULT '{}';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS error_class text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS error_summary text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS driver_log text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS finished_at timestamptz;
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS duration_ms bigint NOT NULL DEFAULT 0;
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS statement_preview text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS statement_type text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS operation_name text NOT NULL DEFAULT '';
+ALTER TABLE console_sql_queries ADD COLUMN IF NOT EXISTS target_resources text[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS console_sql_tenant_history_idx ON console_sql_queries(tenant,created_at DESC,id DESC)
+	WHERE parent_id IS NULL;
+CREATE TABLE IF NOT EXISTS console_sql_scripts (
+	id uuid PRIMARY KEY, tenant text NOT NULL, user_id text NOT NULL, name text NOT NULL, statement text NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS console_sql_scripts_owner_idx ON console_sql_scripts(tenant,user_id,updated_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS console_sql_steps_idx ON console_sql_queries(parent_id,ordinal) WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS console_sql_cleanup_idx ON console_sql_queries(catalog,cleanup_after)
 	WHERE cleanup_after IS NOT NULL;
@@ -86,9 +102,10 @@ func (s *Server) cleanupResult(ctx context.Context) error {
 }
 
 func (s *Server) pruneHistory(ctx context.Context) error {
-	_, textErr := s.db.Exec(ctx, `UPDATE console_sql_queries SET statement='' WHERE id IN (
+	_, textErr := s.db.Exec(ctx, `UPDATE console_sql_queries SET statement='',statement_preview='',driver_log='',error_summary='' WHERE id IN (
 		SELECT id FROM console_sql_queries WHERE created_at < now()-make_interval(secs=>$1)
-		AND state NOT IN ('queued','running') AND cleanup_after IS NOT NULL AND statement<>'' ORDER BY created_at LIMIT 500
+		AND state NOT IN ('queued','running') AND cleanup_after IS NOT NULL
+		AND (statement<>'' OR statement_preview<>'' OR driver_log<>'' OR error_summary<>'') ORDER BY created_at LIMIT 500
 	)`, s.cfg.HistoryRetention.Seconds())
 	_, historyErr := s.db.Exec(ctx, `DELETE FROM console_sql_queries WHERE id IN (
 		SELECT id FROM console_sql_queries WHERE created_at < now()-make_interval(secs=>$1)

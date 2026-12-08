@@ -87,6 +87,7 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/projects/{project}/workflows/{id}/versions` |
 | DELETE | `/v1/projects/{project}/workflows/{id}/versions/{version}` |
 | POST | `/v1/projects/{project}/workflows/{id}/versions/{version}/restore` |
+| GET | `/v1/sql/catalog` |
 | POST | `/v1/sql/catalog` |
 | DELETE | `/v1/sql/grants` |
 | GET | `/v1/sql/grants` |
@@ -99,7 +100,11 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/sql/queries/{id}/download` |
 | GET | `/v1/sql/queries/{id}/pages/{page}` |
 | GET | `/v1/sql/queries/{id}/statement` |
+| GET | `/v1/sql/scripts` |
+| DELETE | `/v1/sql/scripts/{id}` |
+| PUT | `/v1/sql/scripts/{id}` |
 | GET | `/v1/sql/table` |
+| GET | `/v1/sql/table/ddl` |
 | GET | `/v1/sql/table/evolution` |
 | GET | `/v1/sql/table/snapshots` |
 | GET | `/v1/sql/tables` |
