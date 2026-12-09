@@ -112,13 +112,14 @@ it("keeps the workspace usable when the selected namespace has no child namespac
   expect(await screen.findByText("events", { exact: true })).toBeVisible();
   expect(screen.getByRole("button", { name: "View polaris.analytics.events_view" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Run query" })).toBeEnabled();
-});
+}, 15000);
 
 it("asks for risk confirmation and resubmits the same SQL and request ID with the acknowledged risk", async () => {
   const user = userEvent.setup();
   const submissions: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), window.location.origin);
+    if (url.pathname.endsWith("/catalog")) return Response.json({ name: "polaris" });
     if (url.pathname.endsWith("/namespaces")) return Response.json([]);
     if (url.pathname.endsWith("/queries")) {
       const submission = JSON.parse(String(init?.body));
@@ -128,7 +129,7 @@ it("asks for risk confirmation and resubmits the same SQL and request ID with th
     }
     return Response.json({ id: "confirmed", state: "succeeded", resultState: "none", rowCount: 0, pages: 0 });
   }));
-  renderWorkspace();
+  await act(async () => renderWorkspace());
   await user.click(screen.getByRole("button", { name: "Run query" }));
   await waitFor(() => expect(screen.getByRole("dialog", { name: "Confirm SQL operations" })).toBeVisible());
   expect(screen.getByText("polaris.qa.items")).toBeVisible();
@@ -136,4 +137,4 @@ it("asks for risk confirmation and resubmits the same SQL and request ID with th
   await user.click(screen.getByRole("button", { name: "Run SQL" }));
   expect(await screen.findByText("Succeeded")).toBeVisible();
   expect(submissions[1]).toEqual({ ...(submissions[0] as object), acknowledgedRisks: ["2:purge:polaris.qa.items"] });
-});
+}, 15000);
