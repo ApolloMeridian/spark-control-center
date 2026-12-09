@@ -26,18 +26,18 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.6.3-dev2)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.3-dev2.jar
+guard_container=$(docker create spark-control-center-sql:1.6.4)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.6.4.jar
 docker rm "${guard_container}"
 
-mc cp ./spark-console-sql-guard-1.6.3-dev2.jar \
+mc cp ./spark-console-sql-guard-1.6.4.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.3-dev2.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.6.4.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -60,7 +60,7 @@ Statement audit events include the target, authorization scope, statement finger
 
 Managed grants and recorded expiry times from `1.6.0-patch` carry forward using the same PostgreSQL database and Polaris configuration. For upgrades from the original `1.6.0`, regrant access to the new managed catalog.
 
-## Upgrade to 1.6.3-dev2
+## Upgrade to 1.6.4
 
 - Deploy the SQL gateway and Driver Guard v7 together and restart the dedicated Kyuubi engines. A single signed handshake verifies the session, catalog, and execution settings.
 - `INSERT OVERWRITE` uses Spark's dynamic partition overwrite mode. On partitioned tables it replaces the partitions present in the input. Whole-table overwrite remains possible on unpartitioned tables. Every overwrite requires confirmation.
