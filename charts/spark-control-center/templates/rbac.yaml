@@ -129,6 +129,14 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [list]
+  {{- if .Values.overview.resourcePools.includeAllPods }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes]
+    verbs: [list]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

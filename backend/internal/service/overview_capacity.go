@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"math"
 	"slices"
 	"time"
 
@@ -12,8 +11,11 @@ import (
 )
 
 type overviewNodeSnapshot struct {
-	elasticByNode map[string]bool
-	fixedCapacity domain.ResourceAmount
+	elasticByNode  map[string]bool
+	fixedCapacity  domain.ResourceAmount
+	budgets        map[string]nodeBudget
+	sparkRequests  map[kube.PodBinding]domain.ResourceAmount
+	fixed, elastic *domain.PoolAllocation
 }
 
 func (s *Service) collectOverviewNodes(ctx context.Context) {
@@ -29,7 +31,11 @@ func (s *Service) collectOverviewNodes(ctx context.Context) {
 				s.logger.Warn("overview resource pools unavailable", "error", err)
 			}
 		} else {
-			s.overviewNodes.Store(classifyOverviewNodes(nodes, s.config))
+			snapshot := classifyOverviewNodes(nodes, s.config)
+			if s.config.OverviewAllPods {
+				s.collectPoolAllocation(ctx, snapshot)
+			}
+			s.overviewNodes.Store(snapshot)
 		}
 		select {
 		case <-ctx.Done():
@@ -40,7 +46,7 @@ func (s *Service) collectOverviewNodes(ctx context.Context) {
 }
 
 func classifyOverviewNodes(nodes []kube.Object, cfg config.Config) *overviewNodeSnapshot {
-	snapshot := &overviewNodeSnapshot{elasticByNode: make(map[string]bool, len(nodes))}
+	snapshot := &overviewNodeSnapshot{elasticByNode: make(map[string]bool, len(nodes)), budgets: make(map[string]nodeBudget, len(nodes))}
 	for _, node := range nodes {
 		name := kube.String(node, "metadata", "name")
 		if name == "" || kube.String(node, "metadata", "deletionTimestamp") != "" {
@@ -53,21 +59,22 @@ func classifyOverviewNodes(nodes []kube.Object, cfg config.Config) *overviewNode
 		elastic := slices.ContainsFunc(cfg.OverviewElasticLabels, func(rule map[string]string) bool {
 			return len(rule) > 0 && matchesNodeLabels(labels, rule)
 		})
-		if elastic || (cfg.OverviewDetectVirtual && isVirtualNode(node, labels)) {
-			snapshot.elasticByNode[name] = true
+		virtual := isVirtualNode(node, labels)
+		explicitVirtual := slices.ContainsFunc(cfg.OverviewVirtualLabels, func(rule map[string]string) bool {
+			return len(rule) > 0 && matchesNodeLabels(labels, rule)
+		})
+		elastic = elastic || explicitVirtual || (cfg.OverviewDetectVirtual && virtual)
+		if !elastic && !matchesNodeLabels(labels, cfg.OverviewFixedLabels) {
 			continue
 		}
-		if !matchesNodeLabels(labels, cfg.OverviewFixedLabels) {
-			continue
-		}
-		snapshot.elasticByNode[name] = false
-		cpu := kube.ParseCPU(kube.String(node, "status", "allocatable", "cpu"))
-		memory := kube.ParseMemoryGiB(kube.String(node, "status", "allocatable", "memory"))
-		if cpu > 0 && !math.IsInf(cpu, 0) {
-			snapshot.fixedCapacity.CPU += cpu
-		}
-		if memory > 0 && !math.IsInf(memory, 0) {
-			snapshot.fixedCapacity.MemoryGiB += memory
+		snapshot.elasticByNode[name] = elastic
+		budget := readNodeBudget(node)
+		// Custom elastic labels may select known virtual nodes even when automatic
+		// classification is off. Their advertised capacity is still synthetic.
+		budget.virtual = explicitVirtual || (elastic && virtual)
+		snapshot.budgets[name] = budget
+		if !elastic {
+			addResources(&snapshot.fixedCapacity, budget.allocatable)
 		}
 	}
 	return snapshot
@@ -105,7 +112,8 @@ func (nodes *overviewNodeSnapshot) summarize(apps []domain.SparkApplication) *do
 		usage             domain.OverviewPoolUsage
 		running, observed int
 	}
-	add := func(node, phase string, resource domain.PodResource) {
+	seen := map[kube.PodBinding]bool{}
+	add := func(namespace, name, node, phase string, resource domain.PodResource) {
 		isElastic, included := nodes.elasticByNode[node]
 		if !included || phase == "FAILED" || phase == "SUCCEEDED" || phase == "COMPLETED" {
 			return
@@ -114,7 +122,18 @@ func (nodes *overviewNodeSnapshot) summarize(apps []domain.SparkApplication) *do
 		if isElastic {
 			pool = &elastic
 		}
-		addResources(&pool.usage.Requested, resource.Request)
+		key := kube.PodBinding{Namespace: namespace, Name: name, Node: node}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		request := resource.Request
+		if nodes.fixed != nil {
+			// Use the same inventory for both sides of the split, even if the
+			// live application cache has refreshed since the last pool scan.
+			request = nodes.sparkRequests[key]
+		}
+		addResources(&pool.usage.Requested, request)
 		if phase == "RUNNING" {
 			pool.running++
 		}
@@ -127,12 +146,14 @@ func (nodes *overviewNodeSnapshot) summarize(apps []domain.SparkApplication) *do
 		if app.Historical || terminalState(app.State) {
 			continue
 		}
-		add(app.DriverNode, app.DriverPhase, app.Driver)
+		add(app.Namespace, app.DriverPod, app.DriverNode, app.DriverPhase, app.Driver)
 		for _, executor := range app.Executors {
-			add(executor.Node, executor.RawState, executor.Resources)
+			add(app.Namespace, executor.Name, executor.Node, executor.RawState, executor.Resources)
 		}
 	}
 	fixed.usage.MetricsAvailable = fixed.running == 0 || fixed.observed > 0
 	elastic.usage.MetricsAvailable = elastic.running == 0 || elastic.observed > 0
+	fixed.usage.Allocation = allocationForUser(nodes.fixed, fixed.usage.Requested)
+	elastic.usage.Allocation = allocationForUser(nodes.elastic, elastic.usage.Requested)
 	return &domain.OverviewResourcePools{Fixed: fixed.usage, Elastic: elastic.usage}
 }

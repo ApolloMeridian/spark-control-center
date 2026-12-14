@@ -202,7 +202,15 @@ For rotated/deleted Driver logs, choose **Loki retained logs**, a time range and
 
 ### Overview resource pools
 
-The fixed pool shows requests and usage from scheduled Spark Pods on fixed nodes. Its capacity is the sum of those nodes' Kubernetes `status.allocatable`. The progress bar shows the share of that capacity requested by Spark Pods in the fixed pool. The elastic pool shows requests and usage from its scheduled Spark Pods. Both values are zero when the pool has no Spark Pods. Unscheduled Pods appear in the scheduling panel.
+Each pool accounts for CPU and memory by assigned node. Pool usage comes from Kubernetes node metrics and includes Spark and host processes. Spark usage comes from Prometheus. The two samples may cover different windows and must not be added together. Incomplete node metrics leave pool usage blank without affecting requests or headroom.
+
+| Color | Allocation |
+| --- | --- |
+| Blue | Requests from Driver and Executor Pods of active SparkApplications visible to the caller. |
+| Amber | All other Pod requests in the pool, system reserves and unschedulable headroom. Hover over the info icon for details. Other tenants contribute only to the totals. |
+| Green | Sum of `max(0, allocatable − all Pod requests)` across schedulable nodes. |
+
+System reserve on physical nodes equals `capacity − allocatable`. Bound Pending Pods count. Unassigned, Succeeded and Failed Pods do not. Requests account for init peaks, restartable sidecars, Pod-level requests and overhead. Cordoned nodes and nodes reporting a non-true Ready condition contribute no free resources. Headroom does not guarantee placement given affinity, taints and fragmentation.
 
 The backend recognizes TKE supernodes by `node.kubernetes.io/instance-type=eklet` and ACK virtual nodes by `type=virtual-kubelet` or known virtual-node taints. For GKE, use `cloud.google.com/gke-nodepool` to match an autoscaling pool by name. Kubernetes Node labels can classify pools across all three platforms.
 
@@ -210,16 +218,25 @@ The backend recognizes TKE supernodes by `node.kubernetes.io/instance-type=eklet
 overview:
   resourcePools:
     enabled: true
+    includeAllPods: true
     autoDetectVirtualNodes: false
     fixedMatchLabels:
       capacity.example.com/pool: fixed
     elasticMatchLabels:
       - capacity.example.com/pool: elastic
+    virtualMatchLabels:
+      - node.kubernetes.io/instance-type: eklet
+    # Optional example. Replace with the actual shared budget for all virtual nodes.
+    virtualAllocatable: {cpu: 128, memoryGiB: 512}
 ```
 
 Apply the labels in each node pool's Kubernetes node configuration. Each rule requires all its labels to match. Any rule in `elasticMatchLabels` can match. Elastic rules take precedence. An empty `fixedMatchLabels: {}` places the remaining nodes in the fixed pool. Enable `autoDetectVirtualNodes` to combine the built-in detection with custom elastic rules.
 
-The backend refreshes the node inventory every 30 seconds. The chart grants its ServiceAccount cluster-scoped `nodes/list` access through a dedicated role and binding. Grant that permission in your managed RBAC when using `rbac.create: false`. The overview displays aggregate application usage when the node inventory is unavailable. Set `overview.resourcePools.enabled: false` to disable pool reporting.
+Nodes matching `virtualMatchLabels` always join the elastic pool. The console ignores synthetic capacity on recognized elastic virtual nodes. If any are present and `virtualAllocatable` is unset, the bar shows requests and reserves only. Capacity and remaining headroom are unknown. Physical autoscaling nodes contribute only their current capacity.
+
+The backend refreshes every 30 seconds independently of dashboard traffic. The chart enables `includeAllPods` by default. Its dedicated ClusterRole grants the backend ServiceAccount `list` on core `nodes`, core `pods` and `metrics.k8s.io` nodes. Listing Pods allows access to Pod specifications across namespaces. The backend caches only aggregate resource data and managed Spark Pod bindings. Grant these permissions manually with `rbac.create: false`. Measured pool usage requires Metrics Server or an equivalent provider.
+
+Set `overview.resourcePools.includeAllPods: false` to keep the original nodes-only overview role. Disabled collection or a failed Pod list falls back to Spark-only figures. An unavailable node inventory or `overview.resourcePools.enabled: false` falls back to the application summary.
 
 ## Tenant permissions in 1.5.3
 

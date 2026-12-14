@@ -479,6 +479,24 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "autoDetectVirtualNodes": { "type": "boolean" },
+            "includeAllPods": { "type": "boolean" },
+            "virtualMatchLabels": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": { "type": "string" }
+              }
+            },
+            "virtualAllocatable": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["cpu", "memoryGiB"],
+              "properties": {
+                "cpu": { "type": "number", "exclusiveMinimum": 0 },
+                "memoryGiB": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            },
             "fixedMatchLabels": {
               "type": "object",
               "additionalProperties": { "type": "string" }

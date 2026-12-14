@@ -183,6 +183,14 @@ export interface DashboardSummary {
 }
 
 export interface OverviewPoolUsage {
+  allocation?: {
+    otherRequested: ResourceAmount;
+    systemReserved: ResourceAmount;
+    unschedulable: ResourceAmount;
+    capacity?: ResourceAmount;
+    remaining?: ResourceAmount;
+    nodeUsed?: ResourceAmount;
+  };
   requested: ResourceAmount;
   used: ResourceAmount;
   metricsAvailable: boolean;

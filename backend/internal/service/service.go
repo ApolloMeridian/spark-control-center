@@ -39,6 +39,8 @@ type Kubernetes interface {
 	TerminatePodByDeadline(context.Context, string, string) error
 	ListPods(context.Context, string) ([]kube.Pod, error)
 	ListNodes(context.Context) ([]kube.Object, error)
+	ListPoolRequests(context.Context) (*kube.PoolRequests, error)
+	ListNodeUsage(context.Context) (map[string]domain.ResourceAmount, error)
 	PodLog(context.Context, string, string, int) ([]string, error)
 	ListEvents(context.Context, string) ([]domain.KubernetesEvent, error)
 }

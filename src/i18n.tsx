@@ -4,6 +4,9 @@ import type { Locale } from './types';
 const messages = {
   'zh-CN': {
     fixedResourcePool: '固定资源池', elasticResourcePool: '弹性资源池', applicationResources: '作业资源汇总',
+    poolUsed: '全池已使用', sparkUsed: 'Spark 已使用', sparkRequests: 'Spark 申请', otherAndReserved: '其他 Pod 与预留', poolFree: '剩余可分配',
+    otherRequests: '其他 Pod 申请', systemReserve: '系统预留', unschedulable: '不可调度', poolUnknown: '容量未知，仅显示申请与预留构成',
+    poolOver: '部分节点申请量已超过可分配量', onlySpark: '仅统计 Spark 作业', poolUsageHint: '全池用量包含 Spark，来自 Kubernetes 节点指标。资源条按申请量与系统预留计算。',
     resourceUsed: '已使用', resourceRequested: '已申请', resourceCapacity: '总容量', metricsUnavailable: 'Prometheus 不可用', applicationHealth: '作业状态分布', totalApplications: '总计', baselinePool: '基线节点池', autoscalePool: '弹性节点池', podsPending: '个 Pod 等待中', waitingCapacity: '等待调度资源', failureReason: '失败原因',
     overview: '运行总览', applications: 'Spark 作业', submitApplication: '提交 Spark 作业', audit: '操作审计', signOut: '退出登录',
     cluster: '集群', namespace: '命名空间', allNamespaces: '全部命名空间', running: '运行中',
@@ -34,6 +37,9 @@ const messages = {
   },
   'en-US': {
     fixedResourcePool: 'Fixed resource pool', elasticResourcePool: 'Elastic resource pool', applicationResources: 'Application resources',
+    poolUsed: 'Pool usage', sparkUsed: 'Spark usage', sparkRequests: 'Spark requests', otherAndReserved: 'Other & reserved', poolFree: 'Available',
+    otherRequests: 'Other Pod requests', systemReserve: 'System reserve', unschedulable: 'Unschedulable', poolUnknown: 'Capacity unknown. Bar shows requests and reserves only.',
+    poolOver: 'Requests exceed allocatable capacity on some nodes', onlySpark: 'Spark applications only', poolUsageHint: 'Node usage includes Spark and comes from Kubernetes node metrics. The bar shows requests and reserves.',
     resourceUsed: 'used', resourceRequested: 'requested', resourceCapacity: 'capacity', metricsUnavailable: 'Prometheus unavailable', applicationHealth: 'Application health', totalApplications: 'total', baselinePool: 'Baseline pool', autoscalePool: 'Autoscale pool', podsPending: 'pods pending', waitingCapacity: 'Waiting for scheduling capacity', failureReason: 'Reason',
     overview: 'Overview', applications: 'Spark Applications', submitApplication: 'Submit Spark Application', audit: 'Operation Audit', signOut: 'Sign out',
     cluster: 'Cluster', namespace: 'Namespace', allNamespaces: 'All namespaces', running: 'Running',

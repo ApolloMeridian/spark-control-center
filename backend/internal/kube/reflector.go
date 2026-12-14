@@ -58,34 +58,47 @@ func (c *Client) listApplicationSnapshot(ctx context.Context, ns string) ([]Obje
 
 func (c *Client) listSnapshot(ctx context.Context, path string) ([]Object, string, error) {
 	items := []Object{}
+	rv, err := listPages(ctx, c, path, url.Values{"limit": {"500"}}, func(page []Object) {
+		items = append(items, page...)
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return items, rv, nil
+}
+
+// Stage page results privately. Publish them only after the entire list succeeds.
+func listPages[T any](ctx context.Context, c *Client, path string, q url.Values, consume func([]T)) (string, error) {
 	token, rv := "", ""
 	seen := map[string]bool{}
-	q := url.Values{"limit": {"500"}}
 	for {
 		if token != "" {
 			q.Set("continue", token)
 		}
 		var page struct {
-			Items    []Object `json:"items"`
+			Items    []T `json:"items"`
 			Metadata struct {
 				ResourceVersion string `json:"resourceVersion"`
 				Continue        string `json:"continue"`
 			} `json:"metadata"`
 		}
 		if err := c.doJSON(ctx, http.MethodGet, path+"?"+q.Encode(), nil, &page); err != nil {
-			return nil, "", err
+			return "", err
+		}
+		if page.Items == nil {
+			return "", fmt.Errorf("missing Kubernetes list items")
 		}
 		if rv != "" && page.Metadata.ResourceVersion != rv {
-			return nil, "", fmt.Errorf("inconsistent Kubernetes list resourceVersion")
+			return "", fmt.Errorf("inconsistent Kubernetes list resourceVersion")
 		}
 		rv = page.Metadata.ResourceVersion
-		items = append(items, page.Items...)
+		consume(page.Items)
 		token = page.Metadata.Continue
 		if token == "" {
-			return items, rv, nil
+			return rv, nil
 		}
 		if seen[token] {
-			return nil, "", fmt.Errorf("repeated Kubernetes continue token")
+			return "", fmt.Errorf("repeated Kubernetes continue token")
 		}
 		seen[token] = true
 	}

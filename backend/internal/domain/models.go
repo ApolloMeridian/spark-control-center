@@ -177,9 +177,19 @@ type OverviewResourcePools struct {
 }
 
 type OverviewPoolUsage struct {
-	Requested        ResourceAmount `json:"requested"`
-	Used             ResourceAmount `json:"used"`
-	MetricsAvailable bool           `json:"metricsAvailable"`
+	Allocation       *PoolAllocation `json:"allocation,omitempty"`
+	Requested        ResourceAmount  `json:"requested"`
+	Used             ResourceAmount  `json:"used"`
+	MetricsAvailable bool            `json:"metricsAvailable"`
+}
+
+type PoolAllocation struct {
+	OtherRequested ResourceAmount  `json:"otherRequested"`
+	SystemReserved ResourceAmount  `json:"systemReserved"`
+	Unschedulable  ResourceAmount  `json:"unschedulable"`
+	Capacity       *ResourceAmount `json:"capacity,omitempty"`
+	Remaining      *ResourceAmount `json:"remaining,omitempty"`
+	NodeUsed       *ResourceAmount `json:"nodeUsed,omitempty"`
 }
 
 type HistorySummary struct {

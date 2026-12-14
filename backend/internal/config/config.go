@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"spark-control-center/backend/internal/domain"
 )
 
 type Config struct {
@@ -42,6 +44,9 @@ type Config struct {
 	MetricsQueryStep        time.Duration
 	MetricsCPURateWindow    time.Duration
 	OverviewPoolsEnabled    bool
+	OverviewAllPods         bool
+	OverviewVirtualBudget   *domain.ResourceAmount
+	OverviewVirtualLabels   []map[string]string
 	OverviewDetectVirtual   bool
 	OverviewFixedLabels     map[string]string
 	OverviewElasticLabels   []map[string]string
@@ -112,6 +117,7 @@ func Load() (Config, error) {
 		MetricsQueryStep:        durationEnv("PROMETHEUS_QUERY_STEP", 15*time.Second),
 		MetricsCPURateWindow:    durationEnv("PROMETHEUS_CPU_RATE_WINDOW", time.Minute),
 		OverviewPoolsEnabled:    boolEnv("OVERVIEW_RESOURCE_POOLS_ENABLED", true),
+		OverviewAllPods:         boolEnv("OVERVIEW_INCLUDE_ALL_PODS", false),
 		OverviewDetectVirtual:   boolEnv("OVERVIEW_AUTO_DETECT_VIRTUAL_NODES", true),
 		HistoryDefaultDays:      intEnv("HISTORY_DEFAULT_DAYS", 7),
 		LokiURL:                 strings.TrimRight(os.Getenv("LOKI_URL"), "/"),
@@ -152,6 +158,18 @@ func Load() (Config, error) {
 	}
 	if err := json.Unmarshal([]byte(env("OVERVIEW_ELASTIC_NODE_LABELS", "[]")), &cfg.OverviewElasticLabels); err != nil {
 		return Config{}, fmt.Errorf("OVERVIEW_ELASTIC_NODE_LABELS must be a JSON array of label objects: %w", err)
+	}
+	if err := json.Unmarshal([]byte(env("OVERVIEW_VIRTUAL_NODE_LABELS", "[]")), &cfg.OverviewVirtualLabels); err != nil {
+		return Config{}, fmt.Errorf("invalid OVERVIEW_VIRTUAL_NODE_LABELS: %w", err)
+	}
+	for _, labels := range cfg.OverviewVirtualLabels {
+		if len(labels) == 0 {
+			return Config{}, fmt.Errorf("OVERVIEW_VIRTUAL_NODE_LABELS entries must contain at least one label")
+		}
+	}
+	if err := json.Unmarshal([]byte(env("OVERVIEW_VIRTUAL_ALLOCATABLE", "null")), &cfg.OverviewVirtualBudget); err != nil ||
+		(cfg.OverviewVirtualBudget != nil && (cfg.OverviewVirtualBudget.CPU <= 0 || cfg.OverviewVirtualBudget.MemoryGiB <= 0)) {
+		return Config{}, fmt.Errorf("OVERVIEW_VIRTUAL_ALLOCATABLE requires positive cpu and memoryGiB")
 	}
 	for _, labels := range cfg.OverviewElasticLabels {
 		if len(labels) == 0 {

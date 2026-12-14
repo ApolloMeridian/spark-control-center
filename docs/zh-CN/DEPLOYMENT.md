@@ -106,7 +106,15 @@ CPU 使用 `container_cpu_usage_seconds_total`，内存使用 `container_memory_
 
 ### 运行总览资源池
 
-固定池显示本池已调度 Spark Pod 的申请和使用量，以及固定节点的 Kubernetes `status.allocatable` 合计。进度条表示固定池的 Spark 请求占可分配容量的比例。弹性池显示本池已调度 Spark Pod 的申请和使用量，空闲时两者为 0。等待分配节点的 Pod 继续显示在调度分布中。
+固定池和弹性池分别按 Pod 实际绑定的节点统计 CPU 和内存。全池已使用来自 Kubernetes 节点指标，包含 Spark 和系统进程。Spark 已使用沿用 Prometheus 数据。两个采样窗口可能不同，不能相加。节点指标不全时，全池已使用显示为「—」，申请量与余量仍可查询。
+
+| 颜色 | 统计口径 |
+| --- | --- |
+| 蓝色 | 当前用户可见的活跃 SparkApplication 的 Driver 和 Executor 申请量。 |
+| 橙色 | 本池其余 Pod 的申请量、系统预留和不可调度余量。悬停信息图标可看明细。其他租户的 Pod 只计入合计。 |
+| 绿色 | 每个可调度节点的 `max(0, allocatable − 所有 Pod 申请量)` 之和。 |
+
+物理节点系统预留为 `capacity − allocatable`。已分配节点的 Pending Pod 计入申请量，未绑定、已成功和已失败的 Pod 不计入。计算涵盖初始化容器峰值、常驻边车、Pod 级申请量和 Pod 开销。已封锁或 Ready 状态异常节点的空余资源不计入绿色段。总余量没有考虑亲和性、污点和碎片化，单个作业能否调度仍取决于调度器。
 
 默认通过 TKE 的 `node.kubernetes.io/instance-type=eklet`、ACK 的 `type=virtual-kubelet` 和已知虚拟节点污点识别弹性节点。GKE 弹性池可使用 `cloud.google.com/gke-nodepool` 匹配池名。以下配置适用于三种平台的自定义 Node 标签。
 
@@ -114,16 +122,25 @@ CPU 使用 `container_cpu_usage_seconds_total`，内存使用 `container_memory_
 overview:
   resourcePools:
     enabled: true
+    includeAllPods: true
     autoDetectVirtualNodes: false
     fixedMatchLabels:
       capacity.example.com/pool: fixed
     elasticMatchLabels:
       - capacity.example.com/pool: elastic
+    virtualMatchLabels:
+      - node.kubernetes.io/instance-type: eklet
+    # 可选示例，按实际配额调整，所有虚拟节点共用这一份
+    virtualAllocatable: {cpu: 128, memoryGiB: 512}
 ```
 
 在节点池配置中设置相应的 **Kubernetes Node 标签**。同一规则内所有标签都要匹配，`elasticMatchLabels` 任意一项命中即可。弹性规则优先，`fixedMatchLabels: {}` 会把其余节点归入固定池。启用 `autoDetectVirtualNodes` 时，内置识别与自定义弹性规则同时生效。
 
-后端每 30 秒刷新节点清单。Chart 为后端 ServiceAccount 创建独立的 `nodes/list` 只读授权。如果 `rbac.create: false`，请在自管 RBAC 中授予该权限。节点清单不可用时，总览显示作业资源汇总。无需资源池数据的部署可以设置 `overview.resourcePools.enabled: false`。
+`virtualMatchLabels` 命中的节点始终归入弹性池。已识别的弹性虚拟节点忽略其上报的超大容量。未配置 `virtualAllocatable` 且池中有虚拟节点时，弹性池只展示申请和预留构成，容量与余量显示为「—」。物理弹性节点按当前在线清单计算，不含将来可能扩容的节点。
+
+后端每 30 秒刷新一次，采集与总览访问次数无关。Chart 默认启用 `includeAllPods`，为后端 ServiceAccount 增加集群级 `list` 权限，覆盖核心 API 的 `nodes`、`pods` 和 `metrics.k8s.io` 的 `nodes`。Pod 列表权限能读取所有命名空间的 Pod 配置，后端只缓存资源统计和受管 Spark Pod 的匹配信息。使用 `rbac.create: false` 时需自行配置权限。全池实测需安装 Metrics Server 或兼容服务。
+
+设置 `overview.resourcePools.includeAllPods: false` 可保留原有仅列出节点的资源池权限。关闭全池采集或 Pod 列表不完整时只显示 Spark 数据。节点清单不可用或 `overview.resourcePools.enabled: false` 时显示作业汇总。
 
 ## 配置边界与环境变量
 

@@ -87,6 +87,12 @@ func (f *fakeKubernetes) TerminatePodByDeadline(_ context.Context, _, name strin
 }
 func (f *fakeKubernetes) ListPods(context.Context, string) ([]kube.Pod, error) { return f.pods, nil }
 func (f *fakeKubernetes) ListNodes(context.Context) ([]kube.Object, error)     { return nil, nil }
+func (f *fakeKubernetes) ListPoolRequests(context.Context) (*kube.PoolRequests, error) {
+	return nil, nil
+}
+func (f *fakeKubernetes) ListNodeUsage(context.Context) (map[string]domain.ResourceAmount, error) {
+	return nil, nil
+}
 func (f *fakeKubernetes) PodLog(context.Context, string, string, int) ([]string, error) {
 	return []string{"INFO ready"}, nil
 }

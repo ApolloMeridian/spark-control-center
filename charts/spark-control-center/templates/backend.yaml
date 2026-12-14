@@ -88,6 +88,12 @@ spec:
               value: {{ .Values.backend.sparkApplicationAPIVersion | quote }}
             - name: OVERVIEW_RESOURCE_POOLS_ENABLED
               value: {{ .Values.overview.resourcePools.enabled | quote }}
+            - name: OVERVIEW_INCLUDE_ALL_PODS
+              value: {{ .Values.overview.resourcePools.includeAllPods | quote }}
+            - name: OVERVIEW_VIRTUAL_NODE_LABELS
+              value: {{ .Values.overview.resourcePools.virtualMatchLabels | toJson | quote }}
+            - name: OVERVIEW_VIRTUAL_ALLOCATABLE
+              value: {{ .Values.overview.resourcePools.virtualAllocatable | toJson | quote }}
             - name: OVERVIEW_AUTO_DETECT_VIRTUAL_NODES
               value: {{ .Values.overview.resourcePools.autoDetectVirtualNodes | quote }}
             - name: OVERVIEW_FIXED_NODE_LABELS

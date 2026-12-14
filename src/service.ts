@@ -91,11 +91,26 @@ export class MockSparkApplicationService implements SparkApplicationService {
         else autoscale += 1;
       });
     });
+    const allocate = (pool: OverviewPoolUsage, cpu: number, memory: number, otherCPU: number, otherMemory: number) => {
+      const systemReserved = { cpu: cpu / 16, memoryGiB: memory / 16 };
+      pool.allocation = {
+        capacity: { cpu, memoryGiB: memory },
+        otherRequested: { cpu: otherCPU, memoryGiB: otherMemory }, systemReserved,
+        unschedulable: { cpu: 0, memoryGiB: 0 },
+        remaining: {
+          cpu: Math.max(0, cpu - pool.requested.cpu - otherCPU - systemReserved.cpu),
+          memoryGiB: Math.max(0, memory - pool.requested.memoryGiB - otherMemory - systemReserved.memoryGiB),
+        },
+        nodeUsed: { cpu: pool.used.cpu + otherCPU * .7, memoryGiB: pool.used.memoryGiB + otherMemory * .8 },
+      };
+    };
+    allocate(resourcePools.fixed, 320, 2560, 64, 620);
+    allocate(resourcePools.elastic, 192, 1536, 28, 224);
     const to = filters.to ? new Date(filters.to) : new Date();
     const from = filters.from ? new Date(filters.from) : new Date(to.getTime() - runtimeConfig.dashboard.defaultHistoryDays * 86400000);
     const submitted = apps.filter((app) => { const time = new Date(app.createdAt); return time >= from && time <= to; }).length;
     const failed = apps.filter((app) => ['FAILED', 'SUBMISSION_FAILED'].includes(app.state) && app.finishedAt && new Date(app.finishedAt) >= from && new Date(app.finishedAt) <= to).length;
-    return { total: apps.length, byState, requested, used, capacity: { cpu: 288, memoryGiB: 2458 }, resourcePools, metricsAvailable: true, nodePools: { baseline, autoscale, pending }, history: { submitted, failed, from: from.toISOString(), to: to.toISOString() } };
+    return { total: apps.length, byState, requested, used, capacity: { cpu: 300, memoryGiB: 2400 }, resourcePools, metricsAvailable: true, nodePools: { baseline, autoscale, pending }, history: { submitted, failed, from: from.toISOString(), to: to.toISOString() } };
   }
   async getAudit() { await wait(150); return readAudit().sort((a, b) => b.timestamp.localeCompare(a.timestamp)); }
   async submitApplication(namespace: string, yaml: string, operator: string) {

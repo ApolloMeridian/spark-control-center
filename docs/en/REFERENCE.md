@@ -184,7 +184,10 @@ Set `PUBLIC_URL` (Helm `backend.publicURL`) to the canonical origin behind TLS p
 | `OVERVIEW_AUTO_DETECT_VIRTUAL_NODES` | Overview resource pool settings |
 | `OVERVIEW_ELASTIC_NODE_LABELS` | Overview resource pool settings |
 | `OVERVIEW_FIXED_NODE_LABELS` | Overview resource pool settings |
+| `OVERVIEW_INCLUDE_ALL_PODS` | Overview resource pool settings |
 | `OVERVIEW_RESOURCE_POOLS_ENABLED` | Overview resource pool settings |
+| `OVERVIEW_VIRTUAL_ALLOCATABLE` | Overview resource pool settings |
+| `OVERVIEW_VIRTUAL_NODE_LABELS` | Overview resource pool settings |
 | `PROMETHEUS_CPU_RATE_WINDOW` | Observability endpoint/query settings |
 | `PROMETHEUS_LOOKBACK` | Observability endpoint/query settings |
 | `PROMETHEUS_QUERY_STEP` | Observability endpoint/query settings |

@@ -1,42 +1,18 @@
-import { ArrowRightOutlined, ClockCircleOutlined, ExclamationCircleOutlined, HistoryOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { Alert, Button, Card, Col, DatePicker, Progress, Row, Skeleton, Space, Statistic, Table, Typography } from 'antd';
+import { ArrowRightOutlined, ClockCircleOutlined, ExclamationCircleOutlined, HistoryOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Col, DatePicker, Progress, Row, Skeleton, Space, Statistic, Table } from 'antd';
 import ReactECharts from 'echarts-for-react';
 import type { Dayjs } from 'dayjs';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useI18n } from '../i18n';
 import { sparkService } from '../service';
-import type { DashboardSummary, OverviewPoolUsage, ResourceAmount, SparkApplication } from '../types';
-import { displayNow, formatCpu, formatMemory, formatTimestamp, stateColor } from '../utils';
+import type { DashboardSummary, SparkApplication } from '../types';
+import { displayNow, formatTimestamp, stateColor } from '../utils';
+import { PoolCards } from '../components/PoolCards';
 import { PageHeader } from '../components/PageHeader';
 import { StatusTag } from '../components/StatusTag';
 import { runtimeConfig } from '../runtimeConfig';
 import { useApplicationEvents } from '../useApplicationEvents';
-
-function UsageCard({ title, used, requested, capacity, formatter, accent, metricsAvailable }: { title: string; used: number; requested: number; capacity?: number; formatter: (n: number) => string; accent: string; metricsAvailable: boolean }) {
-  const { t } = useI18n();
-  const percent = capacity && capacity > 0 ? Math.round((requested / capacity) * 100) : undefined;
-  return <Card className="usage-card">
-    <div className="usage-title">{title}<ThunderboltOutlined /></div>
-    <div className="usage-primary">{metricsAvailable ? formatter(used) : '—'} <small>{metricsAvailable ? t('resourceUsed') : t('metricsUnavailable')}</small></div>
-    <div className="usage-secondary">
-      <span>{formatter(requested)} {t('resourceRequested')}</span>
-      {capacity !== undefined && <span>{formatter(capacity)} {t('resourceCapacity')}</span>}
-    </div>
-    {percent !== undefined && <Progress percent={percent} showInfo={false} strokeColor={accent} trailColor="#edf1f6" />}
-  </Card>;
-}
-
-function PoolCards({ title, usage, capacity }: { title: string; usage: OverviewPoolUsage; capacity?: ResourceAmount }) {
-  const { t } = useI18n();
-  return <section aria-label={title} style={{ marginBottom: 16 }}>
-    <Typography.Title level={5}>{title}</Typography.Title>
-    <Row gutter={[16, 16]}>
-      <Col xs={24} md={12}><UsageCard title={t('cpu')} used={usage.used.cpu} requested={usage.requested.cpu} capacity={capacity?.cpu} formatter={formatCpu} accent="#2868f0" metricsAvailable={usage.metricsAvailable} /></Col>
-      <Col xs={24} md={12}><UsageCard title={t('memory')} used={usage.used.memoryGiB} requested={usage.requested.memoryGiB} capacity={capacity?.memoryGiB} formatter={formatMemory} accent="#7a58e8" metricsAvailable={usage.metricsAvailable} /></Col>
-    </Row>
-  </section>;
-}
 
 export function OverviewPage() {
   const { t } = useI18n(); const navigate = useNavigate(); const [summary, setSummary] = useState<DashboardSummary>(); const [apps, setApps] = useState<SparkApplication[]>([]); const [error, setError] = useState(''); const [lastUpdated, setLastUpdated] = useState<Dayjs>();

@@ -184,7 +184,10 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 | `OVERVIEW_AUTO_DETECT_VIRTUAL_NODES` | 总览资源池设置 |
 | `OVERVIEW_ELASTIC_NODE_LABELS` | 总览资源池设置 |
 | `OVERVIEW_FIXED_NODE_LABELS` | 总览资源池设置 |
+| `OVERVIEW_INCLUDE_ALL_PODS` | 总览资源池设置 |
 | `OVERVIEW_RESOURCE_POOLS_ENABLED` | 总览资源池设置 |
+| `OVERVIEW_VIRTUAL_ALLOCATABLE` | 总览资源池设置 |
+| `OVERVIEW_VIRTUAL_NODE_LABELS` | 总览资源池设置 |
 | `PROMETHEUS_CPU_RATE_WINDOW` | 观测服务地址与查询配置 |
 | `PROMETHEUS_LOOKBACK` | 观测服务地址与查询配置 |
 | `PROMETHEUS_QUERY_STEP` | 观测服务地址与查询配置 |

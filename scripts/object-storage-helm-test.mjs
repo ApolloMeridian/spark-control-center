@@ -71,7 +71,15 @@ const overviewRole = standaloneDocs.find(
 );
 assert.deepEqual(overviewRole?.rules, [
   { apiGroups: [""], resources: ["nodes"], verbs: ["list"] },
+  { apiGroups: [""], resources: ["pods"], verbs: ["list"] },
+  { apiGroups: ["metrics.k8s.io"], resources: ["nodes"], verbs: ["list"] },
 ]);
+assert.deepEqual(
+  manifests("--set", "overview.resourcePools.includeAllPods=false")
+    .find(x => x.kind === "ClusterRole" && x.metadata.name.endsWith("-overview-nodes")).rules,
+  [{ apiGroups: [""], resources: ["nodes"], verbs: ["list"] }],
+);
+assert.throws(() => manifests("--set", "overview.resourcePools.virtualAllocatable.cpu=-1"));
 const overviewBinding = standaloneDocs.find(
   (x) =>
     x.kind === "ClusterRoleBinding" &&
@@ -85,6 +93,8 @@ assert.deepEqual(overviewBinding?.subjects, [
   },
 ]);
 const customPools = manifests(
+  "--set-json",
+  'overview.resourcePools.virtualAllocatable={"cpu":160,"memoryGiB":640}',
   "--set",
   "overview.resourcePools.autoDetectVirtualNodes=false",
   "--set-json",
@@ -95,6 +105,7 @@ const customPools = manifests(
 const poolEnv = customPools.find(
   (x) => x.kind === "Deployment" && x.metadata.name.endsWith("-backend"),
 ).spec.template.spec.containers[0].env;
+assert.deepEqual(JSON.parse(poolEnv.find(e => e.name === "OVERVIEW_VIRTUAL_ALLOCATABLE").value), {cpu:160,memoryGiB:640});
 assert.equal(
   poolEnv.find((e) => e.name === "OVERVIEW_AUTO_DETECT_VIRTUAL_NODES").value,
   "false",
