@@ -41,6 +41,9 @@ CREATE INDEX IF NOT EXISTS spark_history_tenant_idx ON spark_application_history
 	if err = s.migrateLiveApplications(ctx, tx); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(ctx, capacitySchema); err != nil {
+		return err
+	}
 	return s.migrateAuthBudget(ctx, tx)
 }
 

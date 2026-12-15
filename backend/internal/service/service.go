@@ -82,6 +82,7 @@ func New(cfg config.Config, kubernetes Kubernetes, prometheus Prometheus, audits
 
 func (s *Service) StartWatch(ctx context.Context) {
 	go s.collectHistory(ctx)
+	go s.collectCapacity(ctx)
 	go s.reconcileStops(ctx)
 	if s.config.OverviewPoolsEnabled {
 		go s.collectOverviewNodes(ctx)

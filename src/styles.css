@@ -103,3 +103,11 @@ body { min-width: 760px; }
 .cron-editor { display: grid; gap: 12px; padding: 16px; border: 1px solid #e2e9f3; border-radius: 9px; background: #f8faff; }
 .cron-builder-fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }.cron-field { display: grid; gap: 6px; min-width: 100px; }.cron-field > span { color: #66758b; font-size: 12px; }.cron-field > .ant-select { width: 100%; }.cron-field-wide { min-width: 210px; flex: 1; }.cron-expression input { font-family: Consolas, monospace; }
 @media (max-width: 1100px) { .workflow-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.capacity-panel { display: grid; gap: 16px; grid-template-columns:minmax(0,1fr); }
+.capacity-tools { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.capacity-value { font-size: 13px; color: #63748d; }
+.capacity-value strong { font-size: 26px; color:#182944; margin-right:12px; font-variant-numeric:tabular-nums; }
+.capacity-panel .ant-table-cell div, .capacity-sub { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.capacity-sub { display:block; font-size:12px; color:#62748f; }
+.capacity-panel .ant-card { min-width:0; }

@@ -11,6 +11,8 @@ import (
 )
 
 type overviewNodeSnapshot struct {
+	engines        map[string]domain.EngineUsage
+	collected      time.Time
 	elasticByNode  map[string]bool
 	fixedCapacity  domain.ResourceAmount
 	budgets        map[string]nodeBudget
@@ -35,6 +37,7 @@ func (s *Service) collectOverviewNodes(ctx context.Context) {
 			if s.config.OverviewAllPods {
 				s.collectPoolAllocation(ctx, snapshot)
 			}
+			snapshot.collected = time.Now()
 			s.overviewNodes.Store(snapshot)
 		}
 		select {

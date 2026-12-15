@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -43,7 +47,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
+          cache-dependency-path: |
+            backend/go.sum
+            object-storage/go.sum
 
       # This harness owns isolated PostgreSQL/MinIO fixtures and runs both Go
       # modules' tests/vet, including workflow SQL regression, once.
@@ -55,9 +61,12 @@ jobs:
       - name: Test Go backend and storage integrations
         run: node scripts/object-storage-local-test.mjs
 
+      - name: Resolve package version
+        run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
       - name: Build and smoke-test production containers
         run: |
-          version="$(node -p "require('./package.json').version")"
+          version="$VERSION"
           docker build -f Dockerfile.prebuilt -t "spark-control-center:${version}" .
           docker build -f backend/Dockerfile -t "spark-control-center-backend:${version}" .
           docker build -f object-storage/Dockerfile -t "spark-control-center-object-storage:${version}" .
@@ -80,3 +89,37 @@ jobs:
           helm template spark-console charts/spark-control-center \
             --namespace spark-console \
             -f charts/spark-control-center/examples/values-production.yaml >/dev/null
+
+      - name: Validate release version
+        shell: bash
+        run: |
+          test "$(helm show chart charts/spark-control-center | awk '/^version:/ {print $2}')" = "$VERSION"
+          test "$(helm show chart charts/kyuubi | awk '/^version:/ {print $2}')" = "0.1.0-scc.$VERSION"
+
+      - name: Package release assets
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          mkdir -p release
+          docker save -o "release/spark-control-center-$VERSION.tar" "spark-control-center:$VERSION"
+          docker save -o "release/spark-control-center-backend-$VERSION.tar" "spark-control-center-backend:$VERSION"
+          docker save -o "release/spark-control-center-object-storage-$VERSION.tar" "spark-control-center-object-storage:$VERSION"
+          docker save -o "release/spark-control-center-sql-$VERSION.tar" "spark-control-center-sql:$VERSION"
+          helm package charts/spark-control-center --destination release
+          helm package charts/kyuubi --version "0.1.0-scc.$VERSION" --destination release
+          test -f "release/kyuubi-0.1.0-scc.$VERSION.tgz"
+          guard_container=$(docker create "spark-control-center-sql:$VERSION")
+          trap 'docker rm "$guard_container" >/dev/null' EXIT
+          docker cp "$guard_container:/app/sql-guard.jar" "release/spark-console-sql-guard-$VERSION.jar"
+          test -s "release/spark-console-sql-guard-$VERSION.jar"
+          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 7
+
+      - name: Store tested release candidate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0

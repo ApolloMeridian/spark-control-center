@@ -88,6 +88,10 @@ spec:
               value: {{ .Values.backend.sparkApplicationAPIVersion | quote }}
             - name: OVERVIEW_RESOURCE_POOLS_ENABLED
               value: {{ .Values.overview.resourcePools.enabled | quote }}
+            - name: OVERVIEW_RETENTION_DAYS
+              value: {{ .Values.overview.capacity.retentionDays | quote }}
+            - name: OVERVIEW_SQL_ENGINE_NAMESPACE
+              value: {{ .Values.overview.capacity.sqlEngineNamespace | quote }}
             - name: OVERVIEW_INCLUDE_ALL_PODS
               value: {{ .Values.overview.resourcePools.includeAllPods | quote }}
             - name: OVERVIEW_VIRTUAL_NODE_LABELS

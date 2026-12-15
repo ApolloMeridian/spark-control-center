@@ -28,6 +28,7 @@ JSON models: `src/types.ts`, `src/workflows.ts`, `src/objectStorage.ts` and `bac
 | GET | `/v1/auth/me` |
 | GET | `/v1/auth/oidc/callback` |
 | GET | `/v1/auth/oidc/login` |
+| GET | `/v1/dashboard/capacity` |
 | GET | `/v1/dashboard/summary` |
 | GET | `/v1/diagnostics/fingerprints` |
 | GET | `/v1/favorites` |
@@ -187,6 +188,8 @@ Set `PUBLIC_URL` (Helm `backend.publicURL`) to the canonical origin behind TLS p
 | `OVERVIEW_FIXED_NODE_LABELS` | Overview resource pool settings |
 | `OVERVIEW_INCLUDE_ALL_PODS` | Overview resource pool settings |
 | `OVERVIEW_RESOURCE_POOLS_ENABLED` | Overview resource pool settings |
+| `OVERVIEW_RETENTION_DAYS` | Overview resource pool settings |
+| `OVERVIEW_SQL_ENGINE_NAMESPACE` | Overview resource pool settings |
 | `OVERVIEW_VIRTUAL_ALLOCATABLE` | Overview resource pool settings |
 | `OVERVIEW_VIRTUAL_NODE_LABELS` | Overview resource pool settings |
 | `PROMETHEUS_CPU_RATE_WINDOW` | Observability endpoint/query settings |
@@ -242,6 +245,10 @@ Startup migrations require schema/table/index privileges. Back up PostgreSQL bef
 - `application_template_versions`
 - `application_templates`
 - `authentication_rate_windows`
+- `capacity_engines`
+- `capacity_pools`
+- `capacity_samples`
+- `capacity_ticks`
 - `console_sql_bootstrap_claims`
 - `console_sql_grants`
 - `console_sql_permissions`

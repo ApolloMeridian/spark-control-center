@@ -1,11 +1,27 @@
 # Container and Helm deployment
 
-## Upgrading to 1.6.5
+## Upgrading to 1.7.0
 
 1. Back up PostgreSQL and the existing values file. Update image tags for all enabled components. For SQL, follow the [Guard upgrade steps](SQL.md).
 2. The chart enables `overview.resourcePools.includeAllPods` by default. If you manage RBAC, allow cluster-wide listing of Pods and `metrics.k8s.io` nodes. For Spark-only accounting, set this option to `false` before upgrading. Namespace selection scopes applications while pool capacity remains node-based.
 3. Review `runtimeConfig.features`. An omitted `delete` inherits `kill`. Batch actions require `batchOperations`, the individual action and tenant permission. Disabling manual console actions does not pause enabled workflows.
 4. Check `spark_control_center_http_in_flight` (current requests) and `spark_control_center_http_duration_seconds_total` (cumulative request seconds) at the backend `/metrics` endpoint.
+
+### Capacity sampling
+
+When upgrading from 1.6.5, keep your values file and update the chart and enabled image tags. The backend creates sample tables at startup. Use PostgreSQL 14 or newer for `date_bin`. Sampling starts after upgrade without backfilling prior activity. Both keys are optional.
+
+```yaml
+overview:
+  capacity:
+    retentionDays: 30
+    sqlEngineNamespace: ""
+```
+
+- `retentionDays` accepts 1–365 days. Each running application produces at most two role rows per minute. Plan for about 8.64 million rows at 100 continuously active jobs over 30 days. A database claim prevents duplicate minutes across replicas. Expired rows are removed in batches.
+- Set `sqlEngineNamespace` to the namespace where the dedicated Kyuubi **engine Pods** run, for example `kyuubi-scc`. Empty disables engine correlation. Enable SQL, resource pools and `includeAllPods` to reuse the existing Pod inventory. Keep engine namespaces outside the generic submission scope.
+- Driver names must contain the console user hash. Executors are matched via `spark-app-selector`. Custom naming can prevent matching. Duration bands use the signed-in user's SQL history in the current tenant and follow `sql.history.retention`.
+- `GET /v1/dashboard/capacity` accepts `namespace`, `owner`, `image`, `source=direct|workflow`, `workflow` and RFC 3339 `from` and `to` bounds up to 91 days. See [Capacity and efficiency](UI.md).
 
 ### API clients
 
@@ -16,7 +32,7 @@
 ## Build and publish the UI image
 
 ```bash
-docker build -t spark-control-center:1.6.5 .
+docker build -t spark-control-center:1.7.0 .
 ```
 
 For an air-gapped build with a locally cached Nginx base image:
@@ -24,7 +40,7 @@ For an air-gapped build with a locally cached Nginx base image:
 ```bash
 npm ci
 npm run build
-docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.5 .
+docker build -f Dockerfile.prebuilt -t spark-control-center:1.7.0 .
 ```
 
 The image listens on port `8080`, serves `/healthz`, runs as UID 101, and supports a read-only root filesystem. Helm replaces `/usr/share/nginx/html/config/config.js` at runtime, so one immutable image can be promoted through environments.
@@ -36,7 +52,7 @@ Use the repository root as Docker build context:
 ```bash
 export DOCKER_BUILDKIT=1
 docker build -f backend/Dockerfile \
-  -t spark-control-center-backend:1.6.5 .
+  -t spark-control-center-backend:1.7.0 .
 ```
 
 The backend runs as UID 65532 on port `8081`. Startup migrations maintain identity/sessions, tenant-scoped templates/alerts, audit/history, workflow/schedule/run/backfill state and alert coordination. The optional storage process maintains grants, operations and bootstrap records in the same identity database. The database user needs schema/table/index permissions; back up PostgreSQL before upgrading. See the complete [table inventory and API/environment reference](REFERENCE.md).

@@ -106,6 +106,7 @@ func New(cfg config.Config, applicationService ApplicationService, authService *
 	mux.HandleFunc("GET /v1/applications", server.listApplications)
 	mux.HandleFunc("GET /v1/stream", server.applicationStream)
 	mux.HandleFunc("GET /v1/dashboard/summary", server.summary)
+	mux.HandleFunc("GET /v1/dashboard/capacity", server.capacity)
 	mux.HandleFunc("GET /v1/namespaces/{namespace}/applications/{name}", server.getApplication)
 	mux.HandleFunc("GET /v1/namespaces/{namespace}/applications/{name}/metrics", server.applicationMetrics)
 	mux.HandleFunc("POST /v1/namespaces/{namespace}/applications", server.submitApplication)

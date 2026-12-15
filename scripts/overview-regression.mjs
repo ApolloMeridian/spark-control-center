@@ -29,10 +29,34 @@ try {
     };
     await page.waitForTimeout(350);
     await snap("overview");
+    await page.getByText("Capacity & efficiency", { exact: true }).click();
+    const panel = page.locator(".capacity-panel");
+    await panel.locator(".ant-table-row").first().waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    await page.waitForTimeout(450);
+    if (width === 1440)
+      assert.ok(
+        await panel
+          .locator(".ant-table-content")
+          .first()
+          .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      );
+    await snap("capacity");
+    await panel.getByPlaceholder("Filter owner").fill("ml-user");
+    await page.waitForFunction(
+      () => document.querySelectorAll(".capacity-panel .ant-table-row").length === 2,
+    );
+    await panel.getByText("Memory", { exact: true }).click();
+    await panel.locator(".ant-table-row-expand-icon").first().click();
+    await panel.getByText(/Max Pod request/).waitFor();
+    const file = page.waitForEvent("download");
+    await panel.getByText("Export CSV").click();
+    assert.match((await file).suggestedFilename(), /capacity-.*\.csv$/);
+    await page.getByText("Live overview", { exact: true }).click();
     for (const index of [1, 2, 4, 5]) {
       const card = page.locator(".stat-card").nth(index);
       const n = Number(await card.locator(".ant-statistic-content-value").innerText());
-      assert.ok(n>0);
+      assert.ok(n > 0);
       await card.click();
       await page.waitForURL(/applications.*scope=/);
       await page.waitForFunction(

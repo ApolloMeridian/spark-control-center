@@ -283,7 +283,7 @@ export function subscribeApplicationEvents(listener: (change: ApplicationChange)
   return () => source.close();
 }
 
-async function managementRequest<T>(path: string, init?: RequestInit): Promise<T> {
+export async function managementRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), { ...init, signal: init?.signal ?? AbortSignal.timeout(runtimeConfig.api.requestTimeoutMs), credentials: 'include', headers: { Accept: 'application/json', 'X-Requested-With': 'SparkControlCenter', ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers } });
   if (response.status === 401) window.dispatchEvent(new Event('spark-console:unauthorized'));
   if (!response.ok) { const detail = await response.json().catch(() => ({ message: response.statusText })) as { message?: string }; throw new Error(detail.message || `API request failed (${response.status})`); }

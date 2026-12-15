@@ -473,6 +473,14 @@
     "overview": {
       "type": "object",
       "properties": {
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "retentionDays": {"type":"integer","minimum":1,"maximum":365},
+            "sqlEngineNamespace": {"type":"string","maxLength":63}
+          }
+        },
         "resourcePools": {
           "type": "object",
           "additionalProperties": false,

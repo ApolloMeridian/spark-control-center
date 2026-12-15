@@ -10,10 +10,15 @@ import (
 
 // Retain just node totals and bindings for Spark Pods in configured namespaces.
 type PoolRequests struct {
-	ByNode map[string]domain.ResourceAmount
-	Spark  map[PodBinding]domain.ResourceAmount
+	EnginePods []EnginePod
+	ByNode     map[string]domain.ResourceAmount
+	Spark      map[PodBinding]domain.ResourceAmount
 }
 
+type EnginePod struct {
+	Namespace, Name, Role, Selector string
+	Request                         domain.ResourceAmount
+}
 type PodBinding struct{ Namespace, Name, Node string }
 
 type quantities struct{ CPU, Memory string }
@@ -38,7 +43,8 @@ type poolPod struct {
 	Metadata struct {
 		Namespace, Name string
 		Labels          struct {
-			Role string `json:"spark-role"`
+			Role     string `json:"spark-role"`
+			Selector string `json:"spark-app-selector"`
 		}
 	}
 	Spec struct {
@@ -103,6 +109,9 @@ func (c *Client) ListPoolRequests(ctx context.Context) (*PoolRequests, error) {
 			}
 			req := p.effectiveRequest()
 			result.ByNode[node] = sum(result.ByNode[node], req)
+			if p.Metadata.Labels.Selector != "" && p.Metadata.Labels.Role != "" {
+				result.EnginePods = append(result.EnginePods, EnginePod{p.Metadata.Namespace, p.Metadata.Name, p.Metadata.Labels.Role, p.Metadata.Labels.Selector, req})
+			}
 			if p.Metadata.Labels.Role != "" && c.allowedLookup[p.Metadata.Namespace] {
 				result.Spark[PodBinding{p.Metadata.Namespace, p.Metadata.Name, node}] = req
 			}

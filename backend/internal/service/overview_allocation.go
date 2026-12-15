@@ -54,6 +54,9 @@ func (s *Service) collectPoolAllocation(ctx context.Context, nodes *overviewNode
 		s.logger.Debug("overview node usage unavailable", "error", err)
 	}
 	nodes.allocate(requests, usage, s.config.OverviewVirtualBudget)
+	if s.config.SQLEnabled && s.config.OverviewSQLNamespace != "" {
+		nodes.engines = engineRequests(requests.EnginePods, s.config.OverviewSQLNamespace)
+	}
 }
 
 func difference(a, b domain.ResourceAmount) domain.ResourceAmount {

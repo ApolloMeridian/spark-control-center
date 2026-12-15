@@ -60,6 +60,7 @@ const tables = [
       "backend/internal/store/tenant_scope.go",
       "backend/internal/store/alert_outbox.go",
       "backend/internal/store/live_applications.go",
+      "backend/internal/store/capacity.go",
       "backend/internal/store/auth_budget.go",
       "object-storage/internal/storage/store.go",
       "object-storage/internal/storage/limits.go",

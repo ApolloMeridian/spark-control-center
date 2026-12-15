@@ -1,11 +1,27 @@
 # 容器与 Helm 部署
 
-## 1.6.5 升级检查
+## 1.7.0 升级检查
 
 1. 备份 PostgreSQL 和当前 values，更新所有启用组件的镜像标签。使用 SQL 时按 [SQL 升级指南](SQL.md)同步更新 Guard JAR。
 2. 默认启用 `overview.resourcePools.includeAllPods`。如自行维护 RBAC，请允许在集群范围列出 Pod 和 `metrics.k8s.io` 中的 Node。若只允许统计 Spark，升级前将此项设为 `false`。命名空间筛选改变作业范围，资源池总容量仍按节点计算。
 3. 核对 `runtimeConfig.features`。`delete` 省略时继承 `kill`。批量操作还要求启用 `batchOperations` 和对应单项操作，租户权限仍须满足。关闭控制台手动操作不会暂停已启用的工作流。
 4. 检查后端 `/metrics` 的 `spark_control_center_http_in_flight`（当前请求数）和 `spark_control_center_http_duration_seconds_total`（累计请求耗时，秒）。
+
+### 容量采样
+
+升级 1.6.5 时保留原有 values，更新 Chart 和启用组件的镜像。后端启动时自动创建采样表。建议使用 PostgreSQL 15 或更新版本，趋势聚合依赖 PostgreSQL 14 引入的 `date_bin`。首次部署没有历史回填。以下两项都可省略。
+
+```yaml
+overview:
+  capacity:
+    retentionDays: 30
+    sqlEngineNamespace: ""
+```
+
+- `retentionDays` 可设 1 至 365 天。每个运行作业每分钟最多两行角色汇总，100 个持续运行的作业保留 30 天约为 864 万行。过期行按分钟分批清理。多个后端副本共用数据库分钟锁。
+- `sqlEngineNamespace` 指向专用 Kyuubi **引擎 Pod 所在命名空间**，例如 `kyuubi-scc`。空值关闭引擎资源关联。启用需要 SQL、资源池和 `includeAllPods`，复用已有 Pod 列表权限。不要为此将引擎命名空间加入作业提交范围。
+- 控制台使用 Kyuubi Driver 名称中的控制台账户哈希和 `spark-app-selector` 关联 Executor。自定义 Pod 命名规则可能导致缺少引擎样本。查询档位使用当前租户、当前用户的 SQL 历史，保留期仍由 `sql.history.retention` 决定。
+- `GET /v1/dashboard/capacity` 接受 `namespace`、`owner`、`image`、`source=direct|workflow`、`workflow` 以及 RFC 3339 格式的 `from` 和 `to`。单次最多 91 天。参阅[容量与效率](UI.md)。
 
 ### API 客户端迁移
 
@@ -19,8 +35,8 @@
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.5 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.5 .
+docker build -t spark-control-center:1.7.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.7.0 .
 ```
 
 如已缓存 Nginx 基础镜像，可先生成前端产物再使用预构建 Dockerfile：
@@ -28,7 +44,7 @@ docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.5 .
 ```bash
 npm ci
 npm run build
-docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.5 .
+docker build -f Dockerfile.prebuilt -t spark-control-center:1.7.0 .
 ```
 
 前端监听 `8080`，以 UID 101 运行，支持只读根文件系统，并提供 `/healthz`。Helm 在运行时挂载 `/usr/share/nginx/html/config/config.js`，无需为不同环境重建镜像。
@@ -48,11 +64,11 @@ helm upgrade --install spark-console ./charts/spark-control-center \
 首次部署使用发行包生成配置，并填写环境参数。升级时跳过生成步骤，保留已有配置。
 
 ```bash
-helm show values ./spark-control-center-1.6.5.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.7.0.tgz > values-production.local.yaml
 ```
 
 ```bash
-helm upgrade --install spark-console ./spark-control-center-1.6.5.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.7.0.tgz \
   --namespace spark-console --create-namespace \
   -f values-production.local.yaml
 ```

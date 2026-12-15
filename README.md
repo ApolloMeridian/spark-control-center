@@ -4,6 +4,8 @@
 
 Spark Control Center is a web console for operating Apache Spark applications on Kubernetes. It combines application lifecycle operations, live and historical resource metrics, Driver UI access, persisted Executor logs, audit records, and role-based access in one deployable package.
 
+In 1.7.0, [Capacity and efficiency](docs/en/UI.md) tracks requests, observed peaks and idle share by workflow. Export CSV and inspect Driver and Executor sizing suggestions.
+
 ## Start with a task
 
 | Goal | Where to start |
@@ -105,35 +107,35 @@ Build images without a registry prefix:
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.5 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.5 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.5 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.5 .
+docker build -t spark-control-center:1.7.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.7.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.7.0 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.7.0 .
 ```
 
-[Release 1.6.5](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.6.5) includes four image archives, Helm charts for the console and dedicated Kyuubi, and the standalone SQL Guard JAR. The core deployment needs only the frontend and backend images.
+[Release 1.7.0](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.7.0) includes four image archives, Helm charts for the console and dedicated Kyuubi, and the standalone SQL Guard JAR. The core deployment needs only the frontend and backend images.
 
 ```bash
-docker load -i spark-control-center-1.6.5.tar
-docker load -i spark-control-center-backend-1.6.5.tar
-docker load -i spark-control-center-object-storage-1.6.5.tar
-docker load -i spark-control-center-sql-1.6.5.tar
+docker load -i spark-control-center-1.7.0.tar
+docker load -i spark-control-center-backend-1.7.0.tar
+docker load -i spark-control-center-object-storage-1.7.0.tar
+docker load -i spark-control-center-sql-1.7.0.tar
 ```
 
 ## Helm deployment
 
 Chart defaults use the real API and PostgreSQL login. Configure endpoints and existing Secrets in one file. Object storage, SQL and OIDC are opt-in. Use the dedicated example for mock mode.
 
-Generate the file below only for a new installation. On upgrade, keep your existing file, update the image tags and review the [cluster read permissions in 1.6.5](docs/en/DEPLOYMENT.md).
+Generate the file below only for a new installation. On upgrade, keep your existing file, update the image tags and review the [cluster read permissions in 1.7.0](docs/en/DEPLOYMENT.md).
 
 ```bash
-helm show values ./spark-control-center-1.6.5.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.7.0.tgz > values-production.local.yaml
 ```
 
 Configure the environment before deploying.
 
 ```bash
-helm upgrade --install spark-console ./spark-control-center-1.6.5.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.7.0.tgz \
   --namespace spark-console \
   --create-namespace \
   -f values-production.local.yaml

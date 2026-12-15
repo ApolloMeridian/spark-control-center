@@ -44,6 +44,8 @@ type Config struct {
 	MetricsLookback         time.Duration
 	MetricsQueryStep        time.Duration
 	MetricsCPURateWindow    time.Duration
+	OverviewRetentionDays   int
+	OverviewSQLNamespace    string
 	OverviewPoolsEnabled    bool
 	OverviewAllPods         bool
 	OverviewVirtualBudget   *domain.ResourceAmount
@@ -117,6 +119,8 @@ func Load() (Config, error) {
 		MetricsLookback:         durationEnv("PROMETHEUS_LOOKBACK", time.Hour),
 		MetricsQueryStep:        durationEnv("PROMETHEUS_QUERY_STEP", 15*time.Second),
 		MetricsCPURateWindow:    durationEnv("PROMETHEUS_CPU_RATE_WINDOW", time.Minute),
+		OverviewRetentionDays:   intEnv("OVERVIEW_RETENTION_DAYS", 30),
+		OverviewSQLNamespace:    os.Getenv("OVERVIEW_SQL_ENGINE_NAMESPACE"),
 		OverviewPoolsEnabled:    boolEnv("OVERVIEW_RESOURCE_POOLS_ENABLED", true),
 		OverviewAllPods:         boolEnv("OVERVIEW_INCLUDE_ALL_PODS", false),
 		OverviewDetectVirtual:   boolEnv("OVERVIEW_AUTO_DETECT_VIRTUAL_NODES", true),
@@ -162,6 +166,9 @@ func Load() (Config, error) {
 	}
 	if err := json.Unmarshal([]byte(env("OVERVIEW_ELASTIC_NODE_LABELS", "[]")), &cfg.OverviewElasticLabels); err != nil {
 		return Config{}, fmt.Errorf("OVERVIEW_ELASTIC_NODE_LABELS must be a JSON array of label objects: %w", err)
+	}
+	if cfg.OverviewRetentionDays < 1 || cfg.OverviewRetentionDays > 365 {
+		return Config{}, fmt.Errorf("invalid OVERVIEW_RETENTION_DAYS")
 	}
 	if err := json.Unmarshal([]byte(env("OVERVIEW_VIRTUAL_NODE_LABELS", "[]")), &cfg.OverviewVirtualLabels); err != nil {
 		return Config{}, fmt.Errorf("invalid OVERVIEW_VIRTUAL_NODE_LABELS: %w", err)

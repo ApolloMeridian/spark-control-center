@@ -28,6 +28,7 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/auth/me` |
 | GET | `/v1/auth/oidc/callback` |
 | GET | `/v1/auth/oidc/login` |
+| GET | `/v1/dashboard/capacity` |
 | GET | `/v1/dashboard/summary` |
 | GET | `/v1/diagnostics/fingerprints` |
 | GET | `/v1/favorites` |
@@ -187,6 +188,8 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 | `OVERVIEW_FIXED_NODE_LABELS` | 总览资源池设置 |
 | `OVERVIEW_INCLUDE_ALL_PODS` | 总览资源池设置 |
 | `OVERVIEW_RESOURCE_POOLS_ENABLED` | 总览资源池设置 |
+| `OVERVIEW_RETENTION_DAYS` | 总览资源池设置 |
+| `OVERVIEW_SQL_ENGINE_NAMESPACE` | 总览资源池设置 |
 | `OVERVIEW_VIRTUAL_ALLOCATABLE` | 总览资源池设置 |
 | `OVERVIEW_VIRTUAL_NODE_LABELS` | 总览资源池设置 |
 | `PROMETHEUS_CPU_RATE_WINDOW` | 观测服务地址与查询配置 |
@@ -242,6 +245,10 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 - `application_template_versions`
 - `application_templates`
 - `authentication_rate_windows`
+- `capacity_engines`
+- `capacity_pools`
+- `capacity_samples`
+- `capacity_ticks`
 - `console_sql_bootstrap_claims`
 - `console_sql_grants`
 - `console_sql_permissions`

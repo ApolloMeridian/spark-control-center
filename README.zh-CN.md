@@ -4,6 +4,8 @@
 
 Spark Control Center 是面向 Kubernetes 上 Apache Spark 作业的运维控制台，将作业生命周期管理、实时及历史资源指标、Driver UI、Executor 持久化日志、操作审计和权限控制整合为一套可独立部署的应用。
 
+1.7.0 新增[容量与效率](docs/zh-CN/UI.md)，支持按工作流追踪申请量、使用峰值和空闲比例，导出 CSV，并查看 Driver 与 Executor 规格建议。
+
 ## 从任务开始
 
 | 我要做什么 | 从哪里开始 |
@@ -98,35 +100,35 @@ npm run docs:check
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.5 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.5 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.5 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.6.5 .
+docker build -t spark-control-center:1.7.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.7.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.7.0 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.7.0 .
 ```
 
-[1.6.5 发布包](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.6.5)包含四个镜像 TAR、控制台与专用 Kyuubi 的 Helm Chart，以及独立的 SQL Guard JAR。基础部署只需前端和后端镜像。
+[1.7.0 发布包](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.7.0)包含四个镜像 TAR、控制台与专用 Kyuubi 的 Helm Chart，以及独立的 SQL Guard JAR。基础部署只需前端和后端镜像。
 
 ```bash
-docker load -i spark-control-center-1.6.5.tar
-docker load -i spark-control-center-backend-1.6.5.tar
-docker load -i spark-control-center-object-storage-1.6.5.tar
-docker load -i spark-control-center-sql-1.6.5.tar
+docker load -i spark-control-center-1.7.0.tar
+docker load -i spark-control-center-backend-1.7.0.tar
+docker load -i spark-control-center-object-storage-1.7.0.tar
+docker load -i spark-control-center-sql-1.7.0.tar
 ```
 
 ## Helm 部署
 
 Chart 默认使用真实 API 与 PostgreSQL 登录。对象存储、SQL 工作台和 OIDC 按需启用。端点和已有 Secret 引用集中在一个 values 文件，Mock 模式使用专用示例。
 
-首次安装时运行以下命令生成配置。已有部署请保留原文件，更新镜像标签并核对 [1.6.5 的集群读取权限](docs/zh-CN/DEPLOYMENT.md)。
+首次安装时运行以下命令生成配置。已有部署请保留原文件，更新镜像标签并核对 [1.7.0 的集群读取权限](docs/zh-CN/DEPLOYMENT.md)。
 
 ```bash
-helm show values ./spark-control-center-1.6.5.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.7.0.tgz > values-production.local.yaml
 ```
 
 填写环境配置后部署。
 
 ```bash
-helm upgrade --install spark-console ./spark-control-center-1.6.5.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.7.0.tgz \
   --namespace spark-console \
   --create-namespace \
   -f values-production.local.yaml

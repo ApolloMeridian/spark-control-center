@@ -1,3 +1,5 @@
+import { CapacityPanel } from "../components/CapacityPanel";
+import { Segmented } from "antd";
 import { overviewLink } from "../overviewFilters";
 import { useRefresh } from "../useRefresh";
 import {
@@ -37,7 +39,8 @@ import { useApplicationEvents } from "../useApplicationEvents";
 import { useNamespace } from "../useNamespace";
 export function OverviewPage() {
   const { namespace: scopeNamespace } = useNamespace();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [view, setView] = useState("live");
   const navigate = useNavigate();
   const [summary, setSummary] = useState<DashboardSummary>();
   const [apps, setApps] = useState<SparkApplication[]>([]);
@@ -67,7 +70,7 @@ export function OverviewPage() {
     setError,
   );
   useApplicationEvents(load, scopeNamespace);
-  if (error)
+  if (error && view === "live")
     return (
       <Alert
         type="error"
@@ -76,9 +79,7 @@ export function OverviewPage() {
         action={<Button onClick={load}>{t("retry")}</Button>}
       />
     );
-  const failures = apps
-    .filter((app) => ["FAILED", "SUBMISSION_FAILED"].includes(app.state))
-    .slice(0, 4);
+  const failures = apps.filter((app) => ["FAILED", "SUBMISSION_FAILED"].includes(app.state)).slice(0, 4);
   const statusData = Object.entries(summary?.byState ?? {})
     .filter(([, value]) => value > 0)
     .map(([state, value]) => ({
@@ -128,11 +129,22 @@ export function OverviewPage() {
                 setCustom(undefined);
               }}
             />
-            <Button onClick={load}>{t("refresh")}</Button>
+            {view === "live" && <Button onClick={load}>{t("refresh")}</Button>}
           </Space>
         }
       />
-      {!summary ? (
+      <Segmented
+        style={{ marginBottom: 16 }}
+        options={[
+          { value: "live", label: locale === "en-US" ? "Live overview" : "实时总览" },
+          { value: "capacity", label: locale === "en-US" ? "Capacity & efficiency" : "容量与效率" },
+        ]}
+        value={view}
+        onChange={setView}
+      />
+      {view === "capacity" ? (
+        <CapacityPanel namespace={scopeNamespace} custom={custom} days={days} />
+      ) : !summary ? (
         <Skeleton active />
       ) : (
         <>
