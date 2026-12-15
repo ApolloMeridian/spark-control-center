@@ -1,4 +1,4 @@
-ARG GO_IMAGE=golang:1.26.11-alpine
+ARG GO_IMAGE=golang:1.26.12-alpine
 ARG MAVEN_IMAGE=maven:3.9-eclipse-temurin-17
 ARG JAVA_IMAGE=eclipse-temurin:17-jre-jammy
 
