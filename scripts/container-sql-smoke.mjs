@@ -12,10 +12,22 @@ function inspect(sql) {
     "--add-host", "sql-parser:127.0.0.1", "--memory", "512m", "--entrypoint", "java",
     image, "-Xmx256m", "-cp", "/app/sql-guard.jar:/app/lib/*",
   ];
-  const result = spawnSync(command, [
+  const check = () => spawnSync(command, [
     ...args, "org.sparkconsole.SqlGuard", "--check", sql,
-  ], { encoding: "utf8", timeout: 30000 });
+  ], { encoding: "utf8", timeout: 60000 });
+  let result = check();
+  // --check only parses the input. Retry a Docker timeout once, never a parser rejection.
+  if (!classpath && result.error?.code === "ETIMEDOUT") {
+    console.warn("SQL Guard container timed out. Retrying this parser check once.");
+    result = check();
+  }
   assert.ifError(result.error);
+  assert.equal(result.signal, null, "SQL Guard process terminated by signal");
+  assert.ok(result.status === 0 || result.status === 1, result.stderr);
+  if (result.status === 1) {
+    assert.doesNotMatch(result.stderr, /Exception in thread "main" \S*Error\b/);
+    assert.match(result.stderr, /org\.sparkconsole\.SqlGuard\.inspect/, "SQL Guard failed before parsing");
+  }
   return result;
 }
 const good = inspect(`
