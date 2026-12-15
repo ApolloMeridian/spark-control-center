@@ -1,3 +1,4 @@
+import {useUnsaved} from '../unsaved';
 import {
   Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
   Tag, Tooltip, Typography,
@@ -237,10 +238,14 @@ export default function SqlPage() {
 function SqlWorkbench({ draftKey }: { draftKey: string }) {
   const { locale } = useI18n();
   const en = locale === "en-US";
-  const { message } = App.useApp();
+  const {message,modal}=App.useApp();
   const { session } = useAuth();
   const manager = hasPermission(session, "sqlManage");
-  const [sheets, setSheets] = useState(() => draftKey ? drafts(draftKey) : [firstSheet]);
+  const [draftFailure,setDraftFailure]=useState(false);
+ useUnsaved(draftFailure)
+ const [pollError,setPollError]=useState('');
+ const [retryCount,retry]=useState(0);
+ const [sheets, setSheets] = useState(() => draftKey ? drafts(draftKey) : [firstSheet]);
   const [sheetId, setSheetId] = useState(() => sheets[0].id);
   const worksheet = sheets.find((sheet) => sheet.id === sheetId) ?? sheets[0];
   const sql = worksheet.sql;
@@ -256,7 +261,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   };
   useEffect(() => {
     if (!draftKey) return;
-    try { localStorage.setItem(draftKey, JSON.stringify(sheets)); } catch { /* Limited browser storage. */ }
+    try { localStorage.setItem(draftKey, JSON.stringify(sheets));setDraftFailure(false); } catch { setDraftFailure(true); }
   }, [draftKey, sheets]);
   const editor = useRef<SqlEditorHandle>(null);
   const [tab, setTab] = useState("result");
@@ -356,7 +361,9 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
     setStepResult(undefined);
     setPage(1);
     setRows([]);
+    setPollError('');
     if (!queryID) return;
+    let failures=0;
     const controller = new AbortController();
     const refreshed = new Set<string>();
     let timer: number;
@@ -364,22 +371,29 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
       try {
         const next = await request<Query>("/queries/" + queryID + (logView.current === queryID ? "?logs=1" : ""), { signal: controller.signal });
         if (controller.signal.aborted) return;
-        setQuery(next);
+        failures=0;setPollError("");setQuery(next);
         const branches = [next, ...(next.steps ?? [])].flatMap((item) => {
           if (!item.refreshBranches?.length || refreshed.has(item.id)) return [];
           refreshed.add(item.id);
           return item.refreshBranches;
         });
         if (branches.length) setChanged({ branches: [...new Set(branches)] });
-        if (active(next)) timer = window.setTimeout(() => void poll(), 1000);
+        if (active(next)) timer=window.setTimeout(resume,1000);
         else setRefreshHistory((value) => value + 1);
       } catch (error) {
-        if (!controller.signal.aborted) notify(error);
+        if(controller.signal.aborted)return;
+        setPollError(error instanceof Error?error.message:String(error));
+        if(error instanceof SqlRequestError&&error.status<500&&![408,429].includes(error.status))return;
+        timer=window.setTimeout(resume,[2000,5000,10000][Math.min(2,failures++)])
       }
     }
-    void poll();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [queryID, notify]);
+    function resume(){waiting=document.hidden;if(!waiting&&!controller.signal.aborted)void poll()}
+    const visible=()=>{if(!document.hidden&&waiting){window.clearTimeout(timer);resume()}};
+    let waiting=false;
+    document.addEventListener('visibilitychange',visible)
+    resume();
+    return () => { controller.abort();window.clearTimeout(timer);document.removeEventListener('visibilitychange',visible) };
+  }, [queryID, notify,retryCount]);
   useEffect(() => {
     if (!active(query)) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -518,7 +532,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
         {displayed?.state === "succeeded" && (displayed.writeTable || displayed.resultState !== "none") &&
           <Typography.Text type="secondary">{displayed.writeTable
             ? (en ? "Rows appended to " : "已追加数据到 ") + displayed.writeTable
-            : `${displayed.rowCount.toLocaleString(locale)} ${en ? "rows stored" : "行已保存"}`}</Typography.Text>}
+            : `${displayed.rowCount?.toLocaleString(locale)??"—"} ${en ? "rows stored" : "行已保存"}`}</Typography.Text>}
       </Space>
       {!queryExpired && !!displayed?.columns?.length && <Table
         size="small" rowKey="id" pagination={false} scroll={{ x: "max-content" }}
@@ -582,14 +596,18 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
         <Card size="small" title={en ? "Spark SQL" : "Spark SQL 查询"}
           extra={<Button size="small" onClick={() => setLibrary(true)}>{en ? "Scripts" : "脚本"}</Button>}>
           <Space direction="vertical" className="sql-full-width">
-            <Tabs className="sql-worksheet-tabs" size="small" type="editable-card" activeKey={worksheet.id}
+             {draftFailure&&<Alert type="warning" message={en?"Draft could not be saved in this browser. Save the script before leaving.":"浏览器无法保存草稿，请在离开前保存脚本。"}/>}
+ <Tabs className="sql-worksheet-tabs"  size="small" type="editable-card" activeKey={worksheet.id}
               onChange={setSheetId} items={sheets.map((sheet) => ({ key: sheet.id, label: sheet.name, closable: sheets.length > 1 }))}
               onEdit={(target, action) => {
                 if (action === "add") addSheet();
                 else if (typeof target === "string" && sheets.length > 1) {
-                  const remaining = sheets.filter((sheet) => sheet.id !== target);
+                  const discard=()=>{const remaining = sheets.filter((sheet) => sheet.id !== target);
                   setSheets(remaining);
-                  if (sheetId === target) setSheetId(remaining[0].id);
+                  if (sheetId === target) setSheetId(remaining[0].id);}
+ const sheet=sheets.find(x=>x.id===target);
+ if(sheet?.sql.trim())modal.confirm({title:en?"Close this worksheet and discard its draft?":"关闭工作表并丢弃草稿？",onOk:discard});
+ else discard();
                 }
               }} />
             <Suspense fallback={<div className="sql-editor" aria-busy="true" />}>
@@ -597,13 +615,14 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
                 completions={[...catalogItems.map((item) => quoteRelation(item.name)), ...catalogColumns]} />
             </Suspense>
             <Space>
-              <Button type="primary" disabled={!sql.trim() || active(query)} loading={loading} onClick={() => void submit()}>{en ? "Run query" : "运行查询"}</Button>
+              <Button type="primary" disabled={!sql.trim() || active(query)||!!(queryID&&!query&&!pollError)} loading={loading} onClick={() => void submit()}>{en ? "Run query" : "运行查询"}</Button>
               {query && active(query) && <Button onClick={() => void request(`/queries/${query.id}/cancel`, jsonBody("POST", {})).catch(notify)}>{en ? "Cancel query" : "取消查询"}</Button>}
             </Space>
           </Space>
         </Card>
         <Card size="small">
-          <Tabs activeKey={tab} onChange={setTab} items={[
+           {pollError&&<Alert type="warning" message={en?'Query status unavailable':'暂时无法获取查询状态'} description={pollError} action={<Button onClick={()=>retry(n=>n+1)}>{en?'Reconnect':'重新连接'}</Button>}/>}
+ <Tabs activeKey={tab} onChange={setTab} items={[
             { key: "result", label: en ? "Results" : "查询结果", children: result },
             { key: "history", label: en ? "History" : "查询历史", children: <>
               <Space className="sql-history-filters" wrap>
@@ -642,7 +661,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
                 { title: en ? "Status" : "状态", width: 180, render: (_, item) => <>{stateTag(item)}{expired(item) && <Tag color="gold">{expiredLabel}</Tag>}
                   {item.errorSummary && item.state === "failed" && <Typography.Text type="danger" className="sql-history-error"
                     ellipsis={{ tooltip: [item.errorClass, item.errorSummary].filter(Boolean).join(" · ") }}>{item.errorSummary}</Typography.Text>}</> },
-                { title: en ? "Rows · duration" : "行数与耗时", width: 117, render: (_, item) => `${item.rowCount.toLocaleString(locale)} · ${item.durationMs === undefined ? "—" : duration(item.durationMs)}` },
+                { title: en ? "Rows · duration" : "行数与耗时", width: 117, render: (_, item) => `${item.rowCount?.toLocaleString(locale)??"—"} · ${item.durationMs === undefined ? "—" : duration(item.durationMs)}` },
                 { title: en ? "Submitted" : "提交时间", width: 163, render: (_, item) => <>{formatTimestamp(item.createdAt)}
                   {historyScope === "tenant" && <div>{item.actorName}</div>}</> },
                 { title: en ? "Actions" : "操作", width: 160, render: (_, item) => <Space wrap size={0}>

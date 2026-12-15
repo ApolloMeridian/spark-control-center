@@ -145,6 +145,7 @@ Set `PUBLIC_URL` (Helm `backend.publicURL`) to the canonical origin behind TLS p
 | `AUTH_INITIAL_ADMIN_USERNAME` | Local login/session; initial admin only in local mode |
 | `AUTH_MODE` | Local login/session; initial admin only in local mode |
 | `AUTH_SESSION_TTL` | Local login/session; initial admin only in local mode |
+| `CONSOLE_FEATURES` | Runtime setting; see configuration source and Helm values |
 | `DATABASE_HOST` | PostgreSQL connection/pool; credentials from Secret |
 | `DATABASE_MAX_OPEN_CONNECTIONS` | PostgreSQL connection/pool; credentials from Secret |
 | `DATABASE_NAME` | PostgreSQL connection/pool; credentials from Secret |

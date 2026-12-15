@@ -2,6 +2,8 @@
 
 ## Application operations
 
+Choose a namespace and time range on the overview. Pending and failure cards open grouped states. History cards also carry the time bounds and include archived instances. Reset filters for all authorized namespaces. Preview a batch before killing or deleting jobs and inspect each result. Reselect any application recreated under the same name.
+
 Start with the overview to inspect live resources and historical submission/failure totals, then filter applications by namespace, owner and state.
 
 ![Operations overview](../images/overview-1440.png)
@@ -42,7 +44,7 @@ Backfill previews show the first 50 occurrences. Choose forward/reverse order an
 
 ## Object storage
 
-Create empty directories as drafts; they become persistent only when a file is written beneath them. Search file names and relative paths recursively within the current prefix; Next continues bounded scan batches. See [object-storage setup and permissions](OBJECT-STORAGE.md).
+Create empty directories as drafts; they become persistent only when a file is written beneath them. Search matches files and folder names across the current directory without descending into subdirectories. See [object-storage setup and permissions](OBJECT-STORAGE.md).
 
 ![Draft folder](../images/object-storage-draft-folder-1440.png)
 

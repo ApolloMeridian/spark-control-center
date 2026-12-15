@@ -26,6 +26,12 @@ func TestPostgresAuditRoundTrip(t *testing.T) {
 	if err := store.Insert(ctx, audit); err != nil {
 		t.Fatal(err)
 	}
+	for _, ns := range []string{"spark", "elsewhere"} {
+		page, e := store.QueryAudit(ctx, domain.User{Namespaces: []string{ns}}, domain.PageFilter{Query: audit.ID, Page: 1, Size: 1, Operator: "admin"})
+		if e != nil || (ns == "spark") != (page.Total == 1) {
+			t.Fatal(ns, page, e)
+		}
+	}
 	rows, err := store.List(ctx, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -62,6 +68,21 @@ func TestPostgresApplicationHistoryRoundTrip(t *testing.T) {
 	}
 	if err := store.UpsertApplications(ctx, []domain.SparkApplication{app}); err != nil {
 		t.Fatal(err)
+	}
+	app.ID += "-page"
+	app.Namespace = app.ID
+	if err := store.CollectApplicationNamespace(ctx, app.Namespace, func(context.Context) ([]domain.SparkApplication, error) { return []domain.SparkApplication{app}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	projection, ok, e := store.LiveProjection(ctx, app.Namespace, app.ID)
+	if e != nil || !ok || projection.ID != app.ID || projection.YAML != "" {
+		t.Fatal(projection, e)
+	}
+	for _, scope := range []string{"live", "submitted", "failed"} {
+		page, e := store.QueryLiveApplications(ctx, domain.ApplicationQuery{Namespaces: []string{app.Namespace}, Page: 1, PageSize: 10, State: "FAILED,SUBMISSION_FAILED", Scope: scope, From: now.Add(-time.Hour), To: now.Add(time.Hour)})
+		if e != nil || page.Total != 1 || len(page.Items) != 1 {
+			t.Fatal(scope, page, e)
+		}
 	}
 	summary, err := store.HistorySummary(ctx, now.Add(-time.Hour), now.Add(time.Hour), nil)
 	if err != nil {

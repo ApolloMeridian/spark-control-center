@@ -1,6 +1,6 @@
 image:
   repository: registry.example.com/platform/spark-control-center
-  tag: "1.6.4-dev1"
+  tag: "1.6.5"
 
 backend:
   enabled: false

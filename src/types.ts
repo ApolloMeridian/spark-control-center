@@ -92,7 +92,7 @@ export interface KubernetesEvent {
   count: number;
 }
 
-export interface OperationAudit {
+export interface OperationAudit { tenantId?:string; sqlDetails?:Record<string,unknown>;
   id: string;
   applicationName: string;
   namespace: string;
@@ -198,7 +198,8 @@ export interface OverviewPoolUsage {
 
 export interface ApplicationFilters {
   keyword?: string;
-  state?: ApplicationState;
+  state?: string;
+ scope?:string;
   owner?: string;
   namespace?: string;
   from?: string;
@@ -215,7 +216,7 @@ export interface TemplateParameter { name: string; description?: string; type: '
 export interface TemplateVersion { version: number; manifest: string; parameters?: TemplateParameter[]; createdBy: string; createdAt: string }
 export interface ApplicationTemplate { id: string; name: string; description?: string; namespace: string; manifest: string; parameters: TemplateParameter[]; version: number; maxVersion?: number; disabled: boolean; createdBy: string; createdAt: string; updatedAt: string; versions?: TemplateVersion[] }
 export interface ApplicationFavorite { namespace: string; application: string }
-export interface BatchActionItem { namespace: string; name: string; allowed?: boolean; reason?: string }
+export interface BatchActionItem { uid?: string; namespace: string; name: string; allowed?: boolean; reason?: string }
 export interface BatchActionResult { operation: string; items: OperationAudit[] }
 export type AlertRuleType = 'failure' | 'pending' | 'resource' | 'retries' | 'diagnostic';
 export interface AlertRule { id: string; name: string; type: AlertRuleType; namespaces: string[]; enabled: boolean; version: number; thresholdMinutes?: number; thresholdValue?: number; minimumRetries?: number; diagnosticCodes?: string[]; severity: 'info' | 'warning' | 'error'; notifyWebhook: boolean; createdBy: string; createdAt: string; updatedAt: string }
@@ -246,7 +247,7 @@ export interface SparkApplicationService {
   getDriverLogs(namespace: string, name: string, query: DriverLogQuery): Promise<DriverLogWindow>;
   getSummary(filters?: ApplicationFilters): Promise<DashboardSummary>;
   listApplications(filters?: ApplicationFilters): Promise<SparkApplication[]>;
-  getApplication(namespace: string, name: string): Promise<SparkApplication>;
+  getApplication(namespace: string, name: string, section?:string): Promise<SparkApplication>;
   getApplicationMetrics(namespace: string, name: string, from: string, to: string): Promise<MetricPoint[]>;
   getExecutorLogs(namespace: string, application: string, pod: string, from: string, to: string, direction: 'forward' | 'backward'): Promise<LogEntry[]>;
   submitApplication(namespace: string, yaml: string, operator: string): Promise<SparkApplication>;

@@ -2,6 +2,10 @@
 
 Orchestration persists configuration, scheduling cursors and execution state in PostgreSQL. It does not depend on an external DolphinScheduler installation and runs only SparkApplication nodes, not arbitrary scripts.
 
+## Find a run
+
+Select a project and open workflow or task history. Filter by workflow, trigger, state, operator or time. Only the active tab loads its page. Open a run to retrieve the DAG and tasks. New task records retain the SparkApplication UID so a reused name still links to the original instance.
+
 ## Tenant and permission boundaries
 
 New administrator accounts start in the built-in `admin` tenant (all module permissions); new viewer accounts start in `viewer` (overview and applications only). Upgrades preserve existing user assignments and project ownership, including `default`. Existing tenants without an explicit policy retain legacy effective permissions until an administrator configures the tenant. This avoids migrating or hiding historical projects. Custom tenant assignments survive subsequent OIDC logins; accounts still in their role-default built-in tenant switch to the corresponding default when the mapped OIDC role changes.

@@ -25,7 +25,7 @@ export function filterAudit(rows: OperationAudit[], filters: AuditFilters) {
       (!filters.operation || row.operation === filters.operation) &&
       (!filters.result || row.result === filters.result) &&
       [
-        row.applicationName,
+        row.id,row.tenantId||"",row.applicationName,
         row.namespace,
         row.operator,
         row.operation,

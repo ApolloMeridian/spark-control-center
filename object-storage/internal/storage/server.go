@@ -82,7 +82,33 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("DELETE /v1/policies/{id}", s.deletePolicy)
 	api.HandleFunc("GET /v1/operations", func(w http.ResponseWriter, r *http.Request) {
 		u := who(r)
-		items, e := s.Store.Operations(r.Context(), u.User, u.Grants)
+		v := r.URL.Query()
+		f := operationFilter{page: 1, size: 200, q: v.Get("q"), action: v.Get("operation"), result: v.Get("result"), actor: v.Get("operator"), tenant: v.Get("tenant")}
+		if v.Has("page") {
+			f.page, _ = strconv.Atoi(v.Get("page"))
+		}
+		if v.Has("pageSize") {
+			f.size, _ = strconv.Atoi(v.Get("pageSize"))
+		}
+		if f.page < 1 || f.page > 1000000 || f.size < 1 || f.size > 200 {
+			s.respond(w, nil, fail(400, "invalid_request"))
+			return
+		}
+		for k, p := range map[string]**time.Time{"from": &f.from, "to": &f.to} {
+			if v.Get(k) != "" {
+				t, err := time.Parse(time.RFC3339, v.Get(k))
+				if err != nil {
+					s.respond(w, nil, fail(400, "invalid_request"))
+					return
+				}
+				*p = &t
+			}
+		}
+		if f.from != nil && f.to != nil && f.from.After(*f.to) {
+			s.respond(w, nil, fail(400, "invalid_request"))
+			return
+		}
+		items, e := s.Store.operationPage(r.Context(), u.User, u.Grants, &f)
 		for i := range items {
 			item := &items[i]
 			if item.Action == "COPY" {
@@ -92,6 +118,10 @@ func (s *Server) Handler() http.Handler {
 					item.Target = ""
 				}
 			}
+		}
+		if v.Has("page") || v.Has("pageSize") {
+			s.respond(w, map[string]any{"items": items, "total": f.total}, e)
+			return
 		}
 		s.respond(w, items, e)
 	})

@@ -112,6 +112,15 @@ func TestCrossTenantPolicyManagementPreservesDataBoundaries(t *testing.T) {
 		SELECT 'unrelated-'||id,'other','other','other','EDIT','demo','bucket','team/ab/private.txt','succeeded',now() FROM generate_series(1,201) AS id`); err != nil {
 		t.Fatal(err)
 	}
+	paged := send("admin", "admin", "GET", "/v1/operations?page=2&pageSize=1&operation=DOWNLOAD", "")
+	assertStatus(paged, 200)
+	var page struct {
+		Items []Operation
+		Total int
+	}
+	if e := json.Unmarshal(paged.Body.Bytes(), &page); e != nil || page.Total != 2 || len(page.Items) != 1 {
+		t.Fatal(page, e)
+	}
 	operations := func(user, tenant string) []Operation {
 		t.Helper()
 		w := send(user, tenant, "GET", "/v1/operations", "")

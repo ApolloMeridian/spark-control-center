@@ -1,9 +1,22 @@
 # Container and Helm deployment
 
+## Upgrading to 1.6.5
+
+1. Back up PostgreSQL and the existing values file. Update image tags for all enabled components. For SQL, follow the [Guard upgrade steps](SQL.md).
+2. The chart enables `overview.resourcePools.includeAllPods` by default. If you manage RBAC, allow cluster-wide listing of Pods and `metrics.k8s.io` nodes. For Spark-only accounting, set this option to `false` before upgrading. Namespace selection scopes applications while pool capacity remains node-based.
+3. Review `runtimeConfig.features`. An omitted `delete` inherits `kill`. Batch actions require `batchOperations`, the individual action and tenant permission. Disabling manual console actions does not pause enabled workflows.
+4. Check `spark_control_center_http_in_flight` (current requests) and `spark_control_center_http_duration_seconds_total` (cumulative request seconds) at the backend `/metrics` endpoint.
+
+### API clients
+
+- Send `namespace`, `name` and `uid` for each target to both `/v1/applications/batch/preview` and `/v1/applications/batch/execute`. Preview up to 50 targets, confirm and inspect each execution result.
+- Request `section=summary`, `section=events` or `section=yaml` on application details to load a single section. Omit the parameter for the full response.
+- Core audit, storage operations and project `runs` and `task-runs` accept `page=1&pageSize=20` with a maximum page size of 200. Supply `from` and `to` as RFC 3339 timestamps with offsets. Omitting both pagination parameters preserves the legacy response shape.
+
 ## Build and publish the UI image
 
 ```bash
-docker build -t spark-control-center:1.6.3 .
+docker build -t spark-control-center:1.6.5 .
 ```
 
 For an air-gapped build with a locally cached Nginx base image:
@@ -11,7 +24,7 @@ For an air-gapped build with a locally cached Nginx base image:
 ```bash
 npm ci
 npm run build
-docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.3 .
+docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.5 .
 ```
 
 The image listens on port `8080`, serves `/healthz`, runs as UID 101, and supports a read-only root filesystem. Helm replaces `/usr/share/nginx/html/config/config.js` at runtime, so one immutable image can be promoted through environments.
@@ -23,7 +36,7 @@ Use the repository root as Docker build context:
 ```bash
 export DOCKER_BUILDKIT=1
 docker build -f backend/Dockerfile \
-  -t spark-control-center-backend:1.6.3 .
+  -t spark-control-center-backend:1.6.5 .
 ```
 
 The backend runs as UID 65532 on port `8081`. Startup migrations maintain identity/sessions, tenant-scoped templates/alerts, audit/history, workflow/schedule/run/backfill state and alert coordination. The optional storage process maintains grants, operations and bootstrap records in the same identity database. The database user needs schema/table/index permissions; back up PostgreSQL before upgrading. See the complete [table inventory and API/environment reference](REFERENCE.md).

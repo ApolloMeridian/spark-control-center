@@ -138,3 +138,21 @@ it("asks for risk confirmation and resubmits the same SQL and request ID with th
   expect(await screen.findByText("Succeeded")).toBeVisible();
   expect(submissions[1]).toEqual({ ...(submissions[0] as object), acknowledgedRisks: ["2:purge:polaris.qa.items"] });
 }, 15000);
+
+it("reconnects to the same query after a transient failure without resubmission",async()=>{
+ let sent=0,reads=0;
+ vi.stubGlobal("fetch",vi.fn(async(input:RequestInfo|URL)=>{
+ const path=new URL(String(input),location.origin).pathname;
+ if(path.endsWith("/queries")){sent++;return Response.json({id:"q-retry"},{status:202})}
+ if(path.endsWith("/queries/q-retry")){
+ reads++;
+ return reads===1?Response.json({message:"Unavailable"},{status:503}):Response.json({id:"q-retry",state:"succeeded",pages:0,steps:[]})
+ }
+ return Response.json([])
+ }))
+ await act(async()=>renderWorkspace());
+ await userEvent.click(screen.getByRole("button",{name:"Run query"}))
+ expect(await screen.findByRole("button",{name:"Reconnect"})).toBeVisible()
+ await waitFor(()=>expect(reads).toBe(2),{timeout:6000})
+ expect(sent).toBe(1)
+},15000)

@@ -1,13 +1,26 @@
 # 容器与 Helm 部署
 
+## 1.6.5 升级检查
+
+1. 备份 PostgreSQL 和当前 values，更新所有启用组件的镜像标签。使用 SQL 时按 [SQL 升级指南](SQL.md)同步更新 Guard JAR。
+2. 默认启用 `overview.resourcePools.includeAllPods`。如自行维护 RBAC，请允许在集群范围列出 Pod 和 `metrics.k8s.io` 中的 Node。若只允许统计 Spark，升级前将此项设为 `false`。命名空间筛选改变作业范围，资源池总容量仍按节点计算。
+3. 核对 `runtimeConfig.features`。`delete` 省略时继承 `kill`。批量操作还要求启用 `batchOperations` 和对应单项操作，租户权限仍须满足。关闭控制台手动操作不会暂停已启用的工作流。
+4. 检查后端 `/metrics` 的 `spark_control_center_http_in_flight`（当前请求数）和 `spark_control_center_http_duration_seconds_total`（累计请求耗时，秒）。
+
+### API 客户端迁移
+
+- `/v1/applications/batch/preview` 和 `/v1/applications/batch/execute` 的每个目标都必须包含 `namespace`、`name` 和 `uid`，每批最多 50 个。确认前展示预览，执行后逐项检查结果。
+- 作业详情可传 `section=summary`、`section=events` 或 `section=yaml` 按需读取。省略时沿用完整响应。
+- 审计、存储操作和项目的 `runs`、`task-runs` 列表支持 `page=1&pageSize=20`，每页最多 200 项。`from` 和 `to` 使用带时区的 RFC 3339 时间。旧客户端不带分页参数时继续使用原响应格式。
+
 ## 构建镜像
 
 从代码库根目录执行，镜像名称不包含私有仓库前缀：
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.6.3 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.3 .
+docker build -t spark-control-center:1.6.5 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.5 .
 ```
 
 如已缓存 Nginx 基础镜像，可先生成前端产物再使用预构建 Dockerfile：
@@ -15,7 +28,7 @@ docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.3 .
 ```bash
 npm ci
 npm run build
-docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.3 .
+docker build -f Dockerfile.prebuilt -t spark-control-center:1.6.5 .
 ```
 
 前端监听 `8080`，以 UID 101 运行，支持只读根文件系统，并提供 `/healthz`。Helm 在运行时挂载 `/usr/share/nginx/html/config/config.js`，无需为不同环境重建镜像。
@@ -32,11 +45,14 @@ helm upgrade --install spark-console ./charts/spark-control-center \
   -f ./charts/spark-control-center/examples/values-mock.yaml
 ```
 
-真实部署先复制生产配置示例，再以私有配置覆盖环境参数：
+首次部署使用发行包生成配置，并填写环境参数。升级时跳过生成步骤，保留已有配置。
 
 ```bash
-helm show values ./spark-control-center-1.6.3.tgz > values-production.local.yaml
-helm upgrade --install spark-console ./charts/spark-control-center \
+helm show values ./spark-control-center-1.6.5.tgz > values-production.local.yaml
+```
+
+```bash
+helm upgrade --install spark-console ./spark-control-center-1.6.5.tgz \
   --namespace spark-console --create-namespace \
   -f values-production.local.yaml
 ```

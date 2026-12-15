@@ -380,7 +380,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 					continue
 				}
 			} else {
-				if !owned(app, task.ID) {
+				if !ownedTask(app, *task) {
 					task.Status = "failed"
 					task.Message = "SparkApplication name collision; foreign resource was not modified"
 					task.FinishedAt = stamp(now)
@@ -388,6 +388,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 					*available++
 					continue
 				}
+				task.ApplicationUID = app.ID
 				switch app.State {
 				case "COMPLETED":
 					task.Status = "succeeded"
@@ -441,6 +442,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 				return err
 			}
 			task.Manifest = manifest
+			task.ApplicationUID = ""
 			task.ApplicationName = name
 		}
 		if task.Status != "queued" {

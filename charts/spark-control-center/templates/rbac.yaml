@@ -16,11 +16,13 @@ rules:
       - get
       - list
       - watch
-      {{- if .Values.runtimeConfig.features.submit }}
+      {{- if or .Values.runtimeConfig.features.submit .Values.workflows.enabled }}
       - create
       {{- end }}
-      {{- if .Values.runtimeConfig.features.kill }}
+      {{- if or .Values.runtimeConfig.features.kill .Values.workflows.enabled }}
       - patch
+      {{- end }}
+      {{- if dig "delete" .Values.runtimeConfig.features.kill .Values.runtimeConfig.features }}
       - delete
       {{- end }}
   - apiGroups: [""]
@@ -29,7 +31,7 @@ rules:
       - get
       - list
       - watch
-      {{- if .Values.runtimeConfig.features.kill }}
+      {{- if or .Values.runtimeConfig.features.kill .Values.workflows.enabled }}
       - patch
       - delete
       {{- end }}
@@ -74,11 +76,13 @@ rules:
       - get
       - list
       - watch
-      {{- if $.Values.runtimeConfig.features.submit }}
+      {{- if or $.Values.runtimeConfig.features.submit $.Values.workflows.enabled }}
       - create
       {{- end }}
-      {{- if $.Values.runtimeConfig.features.kill }}
+      {{- if or $.Values.runtimeConfig.features.kill $.Values.workflows.enabled }}
       - patch
+      {{- end }}
+      {{- if dig "delete" $.Values.runtimeConfig.features.kill $.Values.runtimeConfig.features }}
       - delete
       {{- end }}
   - apiGroups: [""]
@@ -87,7 +91,7 @@ rules:
       - get
       - list
       - watch
-      {{- if $.Values.runtimeConfig.features.kill }}
+      {{- if or $.Values.runtimeConfig.features.kill $.Values.workflows.enabled }}
       - patch
       - delete
       {{- end }}

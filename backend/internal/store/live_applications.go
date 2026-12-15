@@ -137,8 +137,21 @@ func (s *PostgresStore) QueryLiveApplications(ctx context.Context, q domain.Appl
  SELECT h.namespace,h.application_name,h.application_id,h.tenant_id,h.owner_name,h.archived_state,h.snapshot->>'createdAt',COALESCE(h.snapshot->>'finishedAt',''),
  (h.snapshot-'logs'-'events'-'metrics'-'yaml') || jsonb_build_object('historical',true,'sparkUiAvailable',false,'lastObservedAt',h.last_seen_at,'state',h.archived_state,'logs','[]'::jsonb,'events','[]'::jsonb,'metrics','[]'::jsonb,'yaml',''),true
  FROM archived h) `
-	where := ` FROM a WHERE namespace=ANY($1) AND ($2='' OR tenant_id='' OR tenant_id=$2) AND (historical OR NOT EXISTS(SELECT 1 FROM workflow_resources r WHERE r.namespace=a.namespace AND r.application_name=a.application_name AND $2<>'' AND r.tenant_id<>$2)) AND ($3='' OR state=$3) AND ($4='' OR owner_name=$4) AND ($5='' OR strpos(lower(application_name||' '||namespace||' '||owner_name),lower($5))>0) AND (NOT $6 OR EXISTS(SELECT 1 FROM application_favorites f WHERE f.user_id=$7 AND f.namespace=a.namespace AND f.application_name IN (a.application_id,a.application_name)))`
+	where := ` FROM a WHERE namespace=ANY($1) AND ($2='' OR tenant_id='' OR tenant_id=$2) AND (historical OR NOT EXISTS(SELECT 1 FROM workflow_resources r WHERE r.namespace=a.namespace AND r.application_name=a.application_name AND $2<>'' AND r.tenant_id<>$2)) AND ($3='' OR state=ANY(string_to_array($3,','))) AND ($4='' OR owner_name=$4) AND ($5='' OR strpos(lower(application_name||' '||namespace||' '||owner_name),lower($5))>0) AND (NOT $6 OR EXISTS(SELECT 1 FROM application_favorites f WHERE f.user_id=$7 AND f.namespace=a.namespace AND f.application_name IN (a.application_id,a.application_name)))`
 	args := []any{ns, domain.TenantScope(ctx), q.State, q.Owner, q.Keyword, q.Favorite, q.UserID}
+	switch q.Scope {
+	case "live":
+		where += " AND NOT historical"
+	case "submitted", "failed":
+		where += " AND EXISTS(SELECT 1 FROM spark_application_history h WHERE h.application_id=a.application_id AND h.namespace=a.namespace AND h.purged_at IS NULL AND "
+		if q.Scope == "failed" {
+			where += "h.state IN ('FAILED','SUBMISSION_FAILED') AND coalesce(h.finished_at,h.last_seen_at)"
+		} else {
+			where += "h.created_at"
+		}
+		where += " BETWEEN $8 AND $9)"
+		args = append(args, q.From, q.To)
+	}
 	if err = tx.QueryRow(ctx, cte+"SELECT count(*)"+where, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
@@ -150,8 +163,9 @@ func (s *PostgresStore) QueryLiveApplications(ctx context.Context, q domain.Appl
 	if q.Direction == "asc" {
 		dir = "ASC"
 	}
+	limit := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 	args = append(args, q.PageSize, int64(q.Page-1)*int64(q.PageSize))
-	rows, err := tx.Query(ctx, cte+"SELECT payload"+where+" ORDER BY "+order+" "+dir+",namespace,application_name,application_id LIMIT $8 OFFSET $9", args...)
+	rows, err := tx.Query(ctx, cte+"SELECT payload"+where+" ORDER BY "+order+" "+dir+",namespace,application_name,application_id"+limit, args...)
 	if err != nil {
 		return result, err
 	}
@@ -174,4 +188,20 @@ func (s *PostgresStore) QueryLiveApplications(ctx context.Context, q domain.Appl
 		return result, err
 	}
 	return result, tx.Commit(ctx)
+}
+
+func (s *PostgresStore) LiveProjection(ctx context.Context, ns, id string) (domain.SparkApplication, bool, error) {
+	var raw []byte
+	var app domain.SparkApplication
+	err := s.pool.QueryRow(ctx, `SELECT payload FROM live_applications l JOIN application_collections c USING(namespace)
+ WHERE namespace=$1 AND application_id=$2 AND ($3='' OR tenant_id='' OR tenant_id=$3)
+ AND c.collected_at>now()-interval '15 seconds'`, ns, id, domain.TenantScope(ctx)).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app, false, nil
+	}
+	if err != nil {
+		return app, false, err
+	}
+	err = json.Unmarshal(raw, &app)
+	return app, err == nil, err
 }

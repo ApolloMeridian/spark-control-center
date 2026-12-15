@@ -140,6 +140,7 @@ func (s *Service) runAuthorized(ctx context.Context, run domain.WorkflowRun) boo
 }
 
 type effectResult struct {
+	UID                                         string
 	Accepted, Skipped, Missing, TerminalFailure bool
 	Message                                     string
 }
@@ -152,7 +153,7 @@ func apiStatus(err error, status int) bool {
 // The instance ID alone is insufficient when retries reuse an application name.
 // Legacy in-flight manifests without the new attempt annotation remain readable.
 func ownedTask(app domain.SparkApplication, task domain.TaskRun) bool {
-	if !owned(app, task.ID) {
+	if (task.ApplicationUID != "" && task.ApplicationUID != app.ID) || !owned(app, task.ID) {
 		return false
 	}
 	var object map[string]any
@@ -184,12 +185,18 @@ func (s *Service) performEffect(ctx context.Context, e workflowEffect) (effectRe
 			return effectResult{TerminalFailure: true, Message: "SparkApplication name collision; foreign resource was not modified"}, nil
 		}
 		if e.Kind == "submit" {
-			return effectResult{Accepted: true}, nil
+			return effectResult{Accepted: true, UID: app.ID}, nil
 		}
 		if app.State == "COMPLETED" || app.State == "FAILED" || app.State == "SUBMISSION_FAILED" || app.State == "FAILED_SUBMISSION" {
-			return effectResult{Accepted: true}, nil
+			return effectResult{Accepted: true, UID: app.ID}, nil
 		}
-		_, err = s.apps.KillApplication(ctx, task.Namespace, task.ApplicationName, run.CreatedBy, "workflow cancellation/timeout")
+		if killer, ok := s.apps.(interface {
+			KillInstance(context.Context, string, string, string, string, string) (domain.OperationAudit, error)
+		}); ok && app.ID != "" {
+			_, err = killer.KillInstance(ctx, task.Namespace, task.ApplicationName, app.ID, run.CreatedBy, "workflow cancellation/timeout")
+		} else {
+			_, err = s.apps.KillApplication(ctx, task.Namespace, task.ApplicationName, run.CreatedBy, "workflow cancellation/timeout")
+		}
 		return effectResult{Accepted: err == nil}, err
 	}
 	if e.Kind == "kill" {
@@ -219,9 +226,9 @@ func (s *Service) performEffect(ctx context.Context, e workflowEffect) (effectRe
 		}
 		return effectResult{}, err
 	}
-	_, err = s.apps.SubmitApplication(ctx, task.Namespace, task.Manifest, run.CreatedBy)
+	app, err = s.apps.SubmitApplication(ctx, task.Namespace, task.Manifest, run.CreatedBy)
 	if err == nil {
-		return effectResult{Accepted: true}, nil
+		return effectResult{Accepted: true, UID: app.ID}, nil
 	}
 	if apiStatus(err, 400) || apiStatus(err, 403) || apiStatus(err, 422) {
 		return effectResult{TerminalFailure: true, Message: err.Error()}, nil
@@ -319,6 +326,7 @@ func (s *Service) ackEffect(ctx context.Context, e workflowEffect, result effect
 				task.Status, task.FinishedAt = "cancelled", stamp(now)
 			}
 		case result.Accepted && e.Kind == "submit":
+			task.ApplicationUID = result.UID
 			task.Status, task.Message, task.NextAttemptAt = "running", "", ""
 			if _, err = tx.Exec(ctx, `INSERT INTO workflow_resources(namespace,application_name,task_id,tenant_id) VALUES($1,$2,$3,$4) ON CONFLICT(namespace,application_name) DO UPDATE SET task_id=EXCLUDED.task_id,tenant_id=EXCLUDED.tenant_id`, task.Namespace, task.ApplicationName, task.ID, run.Snapshot.TenantID); err != nil {
 				return err

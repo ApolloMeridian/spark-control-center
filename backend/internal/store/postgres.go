@@ -379,7 +379,7 @@ WHERE spark_application_history.purged_at IS NULL`,
 }
 
 func (s *PostgresStore) HistorySummary(ctx context.Context, from, to time.Time, namespaces []string) (domain.HistorySummary, error) {
-	result := domain.HistorySummary{From: from.UTC().Format(time.RFC3339), To: to.UTC().Format(time.RFC3339)}
+	result := domain.HistorySummary{From: from.UTC().Format(time.RFC3339Nano), To: to.UTC().Format(time.RFC3339Nano)}
 	err := s.pool.QueryRow(ctx, `
 SELECT
   count(*) FILTER (WHERE created_at >= $1 AND created_at <= $2 AND (COALESCE(cardinality($3::text[]),0)=0 OR namespace=ANY($3))),
@@ -389,7 +389,8 @@ SELECT
       AND COALESCE(finished_at, last_seen_at) <= $2
       AND (COALESCE(cardinality($3::text[]),0)=0 OR namespace=ANY($3))
   )
-FROM spark_application_history h WHERE h.purged_at IS NULL AND ($4='' OR h.tenant_id='' OR h.tenant_id=$4)`, from, to, namespaces, domain.TenantScope(ctx)).Scan(&result.Submitted, &result.Failed)
+FROM spark_application_history h WHERE h.purged_at IS NULL AND h.snapshot<>'{}'::jsonb AND ($4='' OR h.tenant_id='' OR h.tenant_id=$4)
+AND NOT EXISTS(SELECT 1 FROM workflow_resources w JOIN live_applications l ON l.namespace=w.namespace AND l.application_name=w.application_name WHERE l.application_id=h.application_id AND $4<>'' AND w.tenant_id<>$4)`, from, to, namespaces, domain.TenantScope(ctx)).Scan(&result.Submitted, &result.Failed)
 	if err != nil {
 		return domain.HistorySummary{}, fmt.Errorf("query application history summary: %w", err)
 	}

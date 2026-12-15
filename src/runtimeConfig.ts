@@ -38,6 +38,7 @@ export interface RuntimeConfig {
 	sql: boolean;
 	workflows: boolean;
     kill: boolean;
+    delete: boolean;
     audit: boolean;
     sparkUi: boolean;
     submit: boolean;
@@ -73,7 +74,7 @@ const defaults: RuntimeConfig = {
   cluster: { name: 'spark-demo', namespaces: ['spark-prod', 'spark-ml', 'spark-streaming', 'spark-sandbox'] },
   dashboard: { refreshIntervalSeconds: 10, defaultHistoryDays: 7 },
   historyServer: { enabled: false, baseUrl: '' },
-  features: { objectStorage: false, sql: false, kill: true, audit: true, sparkUi: true, submit: true, executorLogs: true, templates: true, batchOperations: true, alerts: true, workflows: true },
+  features: { objectStorage: false, sql: false, kill: true, delete:true, audit: true, sparkUi: true, submit: true, executorLogs: true, templates: true, batchOperations: true, alerts: true, workflows: true },
 };
 
 function normalizeBaseUrl(value: string) {
@@ -94,7 +95,7 @@ export function resolveRuntimeConfig(input: RuntimeConfigInput = {}): RuntimeCon
     cluster: { ...defaults.cluster, ...input.cluster },
     dashboard: { ...defaults.dashboard, ...input.dashboard },
     historyServer: { ...defaults.historyServer, ...input.historyServer, baseUrl: normalizeBaseUrl(input.historyServer?.baseUrl ?? defaults.historyServer.baseUrl) },
-    features: { ...defaults.features, ...input.features },
+    features: { ...defaults.features, ...input.features, delete:input.features?.delete??input.features?.kill??defaults.features.kill },
   };
 }
 

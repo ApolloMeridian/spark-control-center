@@ -574,3 +574,35 @@ func TestEvaluateAlertsSendsPersistedTimestampsOnEveryMatch(t *testing.T) {
 		t.Fatalf("expected stable firstSeenAt and refreshed lastSeenAt, first=%#v second=%#v", first, second)
 	}
 }
+
+type pinnedStore struct{ fakeStore }
+
+func (*pinnedStore) GetApplicationSnapshotByID(ctx context.Context, ns, id string) (domain.SparkApplication, error) {
+	return domain.SparkApplication{ID: id, Name: "demo", Namespace: ns}, nil
+}
+
+func TestBatchPreviewDoesNotFetchMetricsAndRejectsReplacement(t *testing.T) {
+	k := &fakeKubernetes{object: runningObject()}
+	svc := New(config.Config{Namespaces: []string{"spark"}}, k, nil, &pinnedStore{}, slog.Default())
+	ctx := context.Background()
+	rows, err := svc.BatchPreview(ctx, "kill", []domain.BatchActionItem{{Namespace: "spark", Name: "demo", UID: "uid-1"}})
+	if err != nil || len(rows) != 1 || !rows[0].Allowed || rows[0].UID != "uid-1" {
+		t.Fatal(rows, err)
+	}
+	k.object["metadata"].(map[string]any)["uid"] = "uid-2"
+	result, err := svc.BatchExecute(ctx, "kill", "tester", "", rows)
+	if err != nil || result.Items[0].Result != "FAILED" || k.driverTerminated || k.restartDisabled {
+		t.Fatal(result, err)
+	}
+}
+
+func TestSectionOmitsHeavyFields(t *testing.T) {
+	k := &fakeKubernetes{object: runningObject()}
+	svc := New(config.Config{Namespaces: []string{"spark"}}, k, fakePrometheus{}, &fakeStore{}, slog.Default())
+	for _, part := range []string{"summary", "events", "yaml"} {
+		app, e := svc.ApplicationSection(context.Background(), "spark", "demo", part)
+		if e != nil || len(app.Logs) > 0 || len(app.Metrics) > 0 || (app.YAML != "") != (part == "yaml") {
+			t.Fatal(part, e, app)
+		}
+	}
+}

@@ -14,6 +14,7 @@ import (
 )
 
 type Config struct {
+	Features                map[string]bool
 	PublicURL               string
 	APIPrefix               string
 	ObjectStorageEnabled    bool
@@ -152,6 +153,9 @@ func Load() (Config, error) {
 		AlertEvaluationInterval: durationEnv("ALERT_EVALUATION_INTERVAL", time.Minute),
 		AlertWebhookURL:         strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL")),
 		AlertWebhookTimeout:     durationEnv("ALERT_WEBHOOK_TIMEOUT", 10*time.Second),
+	}
+	if err := json.Unmarshal([]byte(env("CONSOLE_FEATURES", "{}")), &cfg.Features); err != nil {
+		return Config{}, fmt.Errorf("invalid CONSOLE_FEATURES: %w", err)
 	}
 	if err := json.Unmarshal([]byte(env("OVERVIEW_FIXED_NODE_LABELS", "{}")), &cfg.OverviewFixedLabels); err != nil {
 		return Config{}, fmt.Errorf("OVERVIEW_FIXED_NODE_LABELS must be a JSON object of label strings: %w", err)
@@ -365,4 +369,12 @@ func contains(values []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (c Config) Feature(name string) bool {
+	v, set := c.Features[name]
+	if !set && name == "delete" {
+		return c.Feature("kill")
+	}
+	return !set || v
 }

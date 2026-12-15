@@ -237,71 +237,7 @@ func (s *Service) GetWorkflowApplication(ctx context.Context, namespace, name st
 	if err != nil {
 		return domain.SparkApplication{}, err
 	}
-	return domain.SparkApplication{Name: name, Namespace: namespace, State: normalizedState(kube.String(object, "status", "applicationState", "state")), YAML: string(raw)}, nil
-}
-
-func (s *Service) GetApplication(ctx context.Context, namespace, name string) (domain.SparkApplication, error) {
-	if !s.config.NamespaceAllowed(namespace) {
-		return domain.SparkApplication{}, &kube.APIError{StatusCode: 403, Message: "namespace is not configured for this service"}
-	}
-	object, snapshot, err := s.resolveApplication(ctx, namespace, name)
-	if err != nil {
-		return domain.SparkApplication{}, err
-	}
-	if snapshot != nil {
-		return *snapshot, nil
-	}
-	name = kube.String(object, "metadata", "name")
-	pods, err := s.kubernetes.ListPods(ctx, namespace)
-	if err != nil {
-		return domain.SparkApplication{}, err
-	}
-	related := relatedPods(object, pods)
-	podNames := applicationPodNames(object, related)
-	usage, history, metricsErr := s.prometheus.Usage(ctx, namespace, podNames)
-	if metricsErr != nil {
-		s.logger.Warn("Prometheus application query failed", "namespace", namespace, "application", name, "error", metricsErr)
-		usage = map[string]metrics.PodUsage{}
-		history = []domain.MetricPoint{}
-	}
-	app := s.mapApplication(object, related, usage)
-	app.Metrics = history
-
-	allEvents, eventErr := s.kubernetes.ListEvents(ctx, namespace)
-	if eventErr != nil {
-		s.logger.Warn("Kubernetes events query failed", "namespace", namespace, "application", name, "error", eventErr)
-	} else {
-		app.Events = filterEvents(allEvents, object, related)
-		for i := len(app.Events) - 1; i >= 0; i-- {
-			if app.Events[i].Reason == "FailedScheduling" {
-				app.PendingReason = app.Events[i].Message
-				break
-			}
-		}
-	}
-	verifiedDriver := ""
-	for _, p := range related {
-		if p.Role == "driver" {
-			verifiedDriver = p.Name
-			if p.Name == app.DriverPod {
-				break
-			}
-		}
-	}
-	logs, logErr := s.kubernetes.PodLog(ctx, namespace, verifiedDriver, 5000)
-	if logErr != nil {
-		s.logger.Warn("driver log query failed", "namespace", namespace, "application", name, "pod", app.DriverPod, "error", logErr)
-	} else {
-		app.Logs = logs
-	}
-	raw, _ := json.MarshalIndent(object, "", "  ")
-	app.YAML = string(raw) + "\n"
-	app.Diagnostics = diagnoseApplication(app)
-	app.Lifecycle = buildLifecycle(app)
-	if err := s.audits.UpsertApplications(ctx, []domain.SparkApplication{app}); err != nil {
-		s.logger.Warn("could not persist detailed SparkApplication snapshot", "namespace", namespace, "application", name, "error", err)
-	}
-	return app, nil
+	return domain.SparkApplication{ID: kube.String(object, "metadata", "uid"), Name: name, Namespace: namespace, State: normalizedState(kube.String(object, "status", "applicationState", "state")), YAML: string(raw)}, nil
 }
 
 func (s *Service) GetApplicationMetrics(ctx context.Context, namespace, name string, from, to time.Time) ([]domain.MetricPoint, error) {
@@ -508,11 +444,14 @@ func (s *Service) SummaryForNamespaces(ctx context.Context, from, to time.Time, 
 }
 
 func (s *Service) KillApplication(ctx context.Context, namespace, name, operator, reason string) (domain.OperationAudit, error) {
+	return s.KillInstance(ctx, namespace, name, "", operator, reason)
+}
+func (s *Service) KillInstance(ctx context.Context, namespace, name, uid, operator, reason string) (domain.OperationAudit, error) {
 	if !s.config.NamespaceAllowed(namespace) {
 		return domain.OperationAudit{}, &kube.APIError{StatusCode: 403, Message: "namespace is not configured for this service"}
 	}
 	object, snapshot, err := s.resolveApplication(ctx, namespace, name)
-	if err == nil && snapshot != nil {
+	if err == nil && (snapshot != nil || uid != "" && uid != kube.String(object, "metadata", "uid")) {
 		err = archivedWriteError()
 	}
 	if err != nil {
@@ -1481,58 +1420,6 @@ func (s *Service) ListFavorites(ctx context.Context, userID string) ([]domain.Ap
 		return nil, err
 	}
 	return value.ListFavorites(ctx, userID)
-}
-
-func (s *Service) BatchPreview(ctx context.Context, operation string, items []domain.BatchActionItem) ([]domain.BatchActionItem, error) {
-	result := make([]domain.BatchActionItem, 0, len(items))
-	for _, item := range items {
-		app, err := s.GetApplication(ctx, item.Namespace, item.Name)
-		if err != nil {
-			item.Allowed = false
-			item.Reason = err.Error()
-		} else if app.Historical {
-			item.Allowed = false
-			item.Reason = "application instance is archived"
-		} else if operation == "kill" && !containsString([]string{"RUNNING", "SUBMITTED"}, app.State) {
-			item.Allowed = false
-			item.Reason = "application is not running or submitted"
-		} else if operation == "delete" && !terminalState(app.State) {
-			item.Allowed = false
-			item.Reason = "application is not terminal"
-		} else {
-			item.Allowed = true
-		}
-		result = append(result, item)
-	}
-	return result, nil
-}
-
-func (s *Service) BatchExecute(ctx context.Context, operation, operator, reason string, items []domain.BatchActionItem) (domain.BatchActionResult, error) {
-	preview, err := s.BatchPreview(ctx, operation, items)
-	if err != nil {
-		return domain.BatchActionResult{}, err
-	}
-	result := domain.BatchActionResult{Operation: strings.ToUpper(operation), Items: []domain.OperationAudit{}}
-	for _, item := range preview {
-		if !item.Allowed {
-			audit := domain.NewOperationAudit(newID(), item.Namespace, item.Name, operator, strings.ToUpper(operation), reason, "FAILED", item.Reason)
-			_ = s.persistAudit(ctx, audit)
-			result.Items = append(result.Items, audit)
-			continue
-		}
-		var audit domain.OperationAudit
-		if operation == "kill" {
-			audit, err = s.KillApplication(ctx, item.Namespace, item.Name, operator, reason)
-		} else {
-			audit, err = s.DeleteApplication(ctx, item.Namespace, item.Name, operator, reason)
-		}
-		if err != nil {
-			audit = domain.NewOperationAudit(newID(), item.Namespace, item.Name, operator, strings.ToUpper(operation), reason, "FAILED", err.Error())
-			_ = s.persistAudit(ctx, audit)
-		}
-		result.Items = append(result.Items, audit)
-	}
-	return result, nil
 }
 
 func validRule(rule domain.AlertRule) error {

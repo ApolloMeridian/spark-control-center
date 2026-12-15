@@ -260,6 +260,7 @@ type ApplicationList struct {
 }
 
 type BatchActionItem struct {
+	UID       string `json:"uid,omitempty"`
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	Allowed   bool   `json:"allowed"`

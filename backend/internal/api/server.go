@@ -67,15 +67,17 @@ type ManagementService interface {
 }
 
 type Server struct {
-	flows     *workflow.Service
-	config    config.Config
-	service   ApplicationService
-	auth      *localauth.Service
-	oidc      *oidcauth.Service
-	logger    *slog.Logger
-	requests  atomic.Uint64
-	errors    atomic.Uint64
-	loginGate authGate
+	flows         *workflow.Service
+	config        config.Config
+	service       ApplicationService
+	auth          *localauth.Service
+	oidc          *oidcauth.Service
+	logger        *slog.Logger
+	requests      atomic.Uint64
+	inFlight      atomic.Int64
+	elapsedMicros atomic.Uint64
+	errors        atomic.Uint64
+	loginGate     authGate
 }
 
 func New(cfg config.Config, applicationService ApplicationService, authService *localauth.Service, oidcService *oidcauth.Service, logger *slog.Logger, workflows ...*workflow.Service) http.Handler {
@@ -139,7 +141,7 @@ func New(cfg config.Config, applicationService ApplicationService, authService *
 	server.registerWorkflows(mux)
 	mux.HandleFunc("/v1/object-storage/{path...}", server.objectStorageProxy)
 	mux.HandleFunc("/v1/sql/{path...}", server.sqlProxy)
-	return server.middleware(server.sameOrigin(server.authenticate(server.auditMutations(mux))))
+	return server.middleware(server.sameOrigin(server.authenticate(server.auditMutations(server.featureGate(mux)))))
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -162,6 +164,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "# HELP spark_control_center_http_requests_total Total HTTP requests.\n# TYPE spark_control_center_http_requests_total counter\nspark_control_center_http_requests_total %d\n", s.requests.Load())
 	_, _ = fmt.Fprintf(w, "# HELP spark_control_center_http_errors_total Total HTTP 5xx responses.\n# TYPE spark_control_center_http_errors_total counter\nspark_control_center_http_errors_total %d\n", s.errors.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE spark_control_center_http_in_flight gauge\nspark_control_center_http_in_flight %d\n# TYPE spark_control_center_http_duration_seconds_total counter\nspark_control_center_http_duration_seconds_total %.6f\n", s.inFlight.Load(), float64(s.elapsedMicros.Load())/1e6)
 	if s.flows != nil {
 		if metrics, err := s.flows.Metrics(r.Context()); err == nil {
 			_, _ = io.WriteString(w, metrics)
@@ -281,7 +284,22 @@ func (s *Server) listApplications(w http.ResponseWriter, r *http.Request) {
 			if size > 200 {
 				size = 200
 			}
-			result, err := query.QueryApplications(r.Context(), domain.ApplicationQuery{Namespaces: currentUser(r).Namespaces, Namespace: v.Get("namespace"), Keyword: v.Get("keyword"), State: v.Get("state"), Owner: v.Get("owner"), Sort: v.Get("sort"), Direction: v.Get("direction"), Favorite: v.Get("favorite") == "true", UserID: currentUser(r).ID, Page: parsePositive(v.Get("page"), 1), PageSize: size})
+			scope := v.Get("scope")
+			var from, to time.Time
+			switch scope {
+			case "", "live":
+			case "submitted", "failed":
+				var err error
+				from, to, err = s.historyRange(r)
+				if err != nil {
+					s.writeError(w, 400, err)
+					return
+				}
+			default:
+				s.writeError(w, 400, fmt.Errorf("invalid application scope"))
+				return
+			}
+			result, err := query.QueryApplications(r.Context(), domain.ApplicationQuery{Scope: scope, From: from, To: to, Namespaces: currentUser(r).Namespaces, Namespace: v.Get("namespace"), Keyword: v.Get("keyword"), State: v.Get("state"), Owner: v.Get("owner"), Sort: v.Get("sort"), Direction: v.Get("direction"), Favorite: v.Get("favorite") == "true", UserID: currentUser(r).ID, Page: parsePositive(v.Get("page"), 1), PageSize: size})
 			if err != nil {
 				s.writeServiceError(w, err)
 				return
@@ -427,7 +445,14 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	summary, err := s.service.SummaryForNamespaces(r.Context(), from, to, currentUser(r).Namespaces)
+	namespaces := currentUser(r).Namespaces
+	if ns := r.URL.Query().Get("namespace"); ns != "" {
+		if !s.requireNamespace(w, currentUser(r), ns) {
+			return
+		}
+		namespaces = []string{ns}
+	}
+	summary, err := s.service.SummaryForNamespaces(r.Context(), from, to, namespaces)
 	if err != nil {
 		s.writeServiceError(w, err)
 		return
@@ -439,7 +464,22 @@ func (s *Server) getApplication(w http.ResponseWriter, r *http.Request) {
 	if !s.requireNamespace(w, currentUser(r), r.PathValue("namespace")) {
 		return
 	}
-	app, err := s.service.GetApplication(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	var app domain.SparkApplication
+	var err error
+	section := r.URL.Query().Get("section")
+	if lightweight, ok := s.service.(interface {
+		ApplicationSection(context.Context, string, string, string) (domain.SparkApplication, error)
+	}); ok && section != "" {
+		switch section {
+		case "summary", "events", "yaml":
+		default:
+			s.writeError(w, 400, fmt.Errorf("invalid section"))
+			return
+		}
+		app, err = lightweight.ApplicationSection(r.Context(), r.PathValue("namespace"), r.PathValue("name"), section)
+	} else {
+		app, err = s.service.GetApplication(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	}
 	if err != nil {
 		s.writeServiceError(w, err)
 		return
@@ -978,6 +1018,30 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, principal) {
 		return
 	}
+	if index, ok := s.service.(interface {
+		QueryAudit(context.Context, domain.User, domain.PageFilter) (domain.Page[domain.OperationAudit], error)
+	}); ok {
+		f, err := parsePage(r)
+		if err != nil {
+			s.writeError(w, 400, err)
+			return
+		}
+		paged := r.URL.Query().Has("page") || r.URL.Query().Has("pageSize")
+		if !paged {
+			f.Size = 1000
+		}
+		result, err := index.QueryAudit(r.Context(), principal, f)
+		if err != nil {
+			s.writeServiceError(w, err)
+			return
+		}
+		if !paged {
+			s.writeJSON(w, 200, result.Items)
+		} else {
+			s.writeJSON(w, 200, result)
+		}
+		return
+	}
 	audits, err := s.service.ListAudit(r.Context())
 	if err != nil {
 		s.writeServiceError(w, err)
@@ -1219,6 +1283,10 @@ func (s *Server) decodeBatch(w http.ResponseWriter, r *http.Request, principal d
 		s.writeError(w, 400, fmt.Errorf("operation must be kill or delete"))
 		return body, false
 	}
+	if !s.config.Feature(body.Operation) {
+		s.writeError(w, 403, fmt.Errorf("operation disabled"))
+		return body, false
+	}
 	if !s.requirePermission(w, principal, body.Operation) {
 		return body, false
 	}
@@ -1226,7 +1294,14 @@ func (s *Server) decodeBatch(w http.ResponseWriter, r *http.Request, principal d
 		s.writeError(w, 400, fmt.Errorf("batch must contain between 1 and 50 applications"))
 		return body, false
 	}
+	seen := map[string]bool{}
 	for _, item := range body.Items {
+		key := item.Namespace + "/" + item.Name
+		if item.Name == "" || item.UID == "" || seen[key] {
+			s.writeError(w, 400, fmt.Errorf("each batch item requires a distinct application name and uid"))
+			return body, false
+		}
+		seen[key] = true
 		if !s.requireNamespace(w, principal, item.Namespace) {
 			return body, false
 		}
@@ -1573,12 +1648,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			r.Header.Set("X-Forwarded-Proto", u.Scheme)
 		}
 		s.requests.Add(1)
+		s.inFlight.Add(1)
+		defer func() { s.inFlight.Add(-1); s.elapsedMicros.Add(uint64(time.Since(started).Microseconds())) }()
 		wrapped := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		wrapped.Header().Set("X-Content-Type-Options", "nosniff")
 		wrapped.Header().Set("Cache-Control", "no-store")
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				s.errors.Add(1)
 				s.logger.Error("panic while serving request", "panic", recovered, "stack", string(debug.Stack()))
 				if !wrapped.wroteHeader {
 					s.writeError(wrapped, http.StatusInternalServerError, fmt.Errorf("internal server error"))

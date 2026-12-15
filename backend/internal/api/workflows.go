@@ -171,6 +171,15 @@ func (s *Server) workflowRequest(w http.ResponseWriter, r *http.Request) {
 				result, err = s.flows.SaveSchedule(ctx, user, x)
 			}
 		}
+	case r.Method == "GET" && strings.HasSuffix(path, "/runs") && r.URL.Query().Get("counts") == "true":
+		result, err = s.flows.RunCounts(ctx, user, project)
+	case r.Method == "GET" && (strings.HasSuffix(path, "/task-runs") || strings.HasSuffix(path, "/runs")) && (r.URL.Query().Has("page") || r.URL.Query().Has("pageSize")):
+		f, e := parsePage(r)
+		if e != nil {
+			s.writeError(w, 400, e)
+			return
+		}
+		result, err = s.flows.QueryRuns(ctx, user, project, strings.HasSuffix(path, "/task-runs"), f)
 	case strings.HasSuffix(path, "/task-runs"):
 		result, err = s.flows.ListRuns(ctx, user, project, true)
 	case strings.Contains(path, "/runs"):

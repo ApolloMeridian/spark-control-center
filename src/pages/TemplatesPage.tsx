@@ -39,7 +39,9 @@ import { formatTimestamp, permittedNamespaces } from "../utils";
 
 type TemplateForm = Partial<ApplicationTemplate>;
 
+import {useNamespace} from '../useNamespace';
 export function TemplatesPage() {
+ const {namespace:scopeNamespace}=useNamespace();
   const { locale } = useI18n();
   const en = locale === "en-US";
   const { session } = useAuth();
@@ -168,7 +170,7 @@ export function TemplatesPage() {
               icon={<FileAddOutlined />}
               onClick={() =>
                 setEditing({
-                  namespace: availableNamespaces[0] || "",
+                  namespace: scopeNamespace||availableNamespaces[0] || "",
                   manifest: "",
                   parameters: [],
                   disabled: false,
@@ -192,7 +194,7 @@ export function TemplatesPage() {
         <Table
           rowKey="id"
           loading={loading}
-          dataSource={items}
+          dataSource={items.filter(x=>!scopeNamespace||x.namespace===scopeNamespace)}
           scroll={{ x: 1050 }}
           columns={[
             {
@@ -245,7 +247,7 @@ export function TemplatesPage() {
                     disabled={
                       row.disabled ||
                       !hasPermission(session, "templatesWrite") ||
-                      !hasPermission(session, "submit")
+                      !runtimeConfig.features.submit || !hasPermission(session, "submit")
                     }
                     onClick={() => {
                       setRendering(row);

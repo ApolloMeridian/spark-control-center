@@ -1,64 +1,24 @@
-import { ReloadOutlined, SearchOutlined } from "@ant-design/icons";
-import {
-  Alert,
-  Button,
-  Card,
-  Input,
-  Select,
-  Table,
-  Tag,
-  Typography,
-} from "antd";
+import { ReloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Table, Tag, Typography } from "antd";
+import { AuditFilters, useAuditPage } from "../components/AuditFilters";
 import type { ColumnsType } from "antd/es/table";
-import { useCallback, useEffect, useMemo, useState } from "react";
+
 import { Navigate } from "react-router-dom";
 import { useAuth } from "../auth";
 import { PageHeader } from "../components/PageHeader";
 import { useI18n } from "../i18n";
-import { sparkService } from "../service";
+import { operationsService } from "../service";
 import { runtimeConfig } from "../runtimeConfig";
 import type { OperationAudit } from "../types";
 import { formatTimestamp } from "../utils";
-import { filterAudit, operationColor } from "../audit";
+import { operationColor } from "../audit";
 
 export function AuditPage() {
   const { session } = useAuth();
   const { t, locale } = useI18n();
   const en = locale === "en-US";
-  const [rows, setRows] = useState<OperationAudit[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [query, setQuery] = useState("");
-  const [error, setError] = useState("");
-  const [operator, setOperator] = useState<string>();
-  const [operation, setOperation] = useState<string>();
-  const [result, setResult] = useState<string>();
-  const [page, setPage] = useState(1);
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      setRows(await sparkService.getAudit());
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    void load();
-  }, [load]);
-  useEffect(() => {
-    setPage(1);
-  }, [query, operator, operation, result]);
-  const filtered = useMemo(
-    () => filterAudit(rows, { query, operator, operation, result }),
-    [rows, query, operator, operation, result],
-  );
-  const options = (field: "operator" | "operation" | "result") =>
-    [...new Set(rows.map((r) => r[field]))]
-      .filter(Boolean)
-      .sort()
-      .map((value) => ({ value, label: value }));
+  const audit = useAuditPage(operationsService.auditPage);
+  const { rows, error, loading, reload: load } = audit;
   if (!runtimeConfig.features.audit || session?.role !== "admin")
     return <Navigate to="/overview" replace />;
   const columns: ColumnsType<OperationAudit> = [
@@ -91,11 +51,7 @@ export function AuditPage() {
       dataIndex: "operation",
       width: 260,
       render: (v) => (
-        <Tag
-          className="audit-operation-tag"
-          color={operationColor(v)}
-          title={v}
-        >
+        <Tag className="audit-operation-tag" color={operationColor(v)} title={v}>
           {v}
         </Tag>
       ),
@@ -105,13 +61,7 @@ export function AuditPage() {
       dataIndex: "result",
       width: 120,
       render: (v) => (
-        <Tag
-          color={
-            v === "SUCCESS" ? "success" : v === "FAILED" ? "error" : "default"
-          }
-        >
-          {v}
-        </Tag>
+        <Tag color={v === "SUCCESS" ? "success" : v === "FAILED" ? "error" : "default"}>{v}</Tag>
       ),
     },
     {
@@ -151,54 +101,7 @@ export function AuditPage() {
         }
       />
       <Card className="filter-card">
-        <div className="audit-filters">
-          <Input
-            allowClear
-            prefix={<SearchOutlined />}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={
-              en ? "Search resource, reason or message" : "搜索资源、原因或消息"
-            }
-            aria-label={en ? "Search audit" : "搜索审计"}
-          />
-          <Select
-            allowClear
-            showSearch
-            value={operator}
-            onChange={setOperator}
-            options={options("operator")}
-            placeholder={t("auditOperator")}
-            aria-label={t("auditOperator")}
-          />
-          <Select
-            allowClear
-            showSearch
-            value={operation}
-            onChange={setOperation}
-            options={options("operation")}
-            placeholder={t("operation")}
-            aria-label={t("operation")}
-          />
-          <Select
-            allowClear
-            value={result}
-            onChange={setResult}
-            options={options("result")}
-            placeholder={t("result")}
-            aria-label={t("result")}
-          />
-          <Button
-            onClick={() => {
-              setQuery("");
-              setOperator(undefined);
-              setOperation(undefined);
-              setResult(undefined);
-            }}
-          >
-            {t("resetFilters")}
-          </Button>
-        </div>
+        <AuditFilters {...audit} />
       </Card>
       {error && (
         <Alert
@@ -213,14 +116,29 @@ export function AuditPage() {
         <Table
           rowKey="id"
           loading={loading}
-          dataSource={filtered}
+          dataSource={rows}
+          expandable={{
+            expandedRowRender: (row) => (
+              <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                {JSON.stringify(
+                  {
+                    id: row.id,
+                    tenantId: row.tenantId,
+                    sqlDetails: row.sqlDetails,
+                    reason: row.reason,
+                    message: row.message,
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
+            ),
+          }}
           columns={columns}
           tableLayout="fixed"
           scroll={{ x: 1495 }}
           pagination={{
-            current: page,
-            onChange: setPage,
-            showSizeChanger: true,
+            ...audit.pagination,
             showTotal: (total) => total + (en ? " records" : " 条记录"),
           }}
           locale={{

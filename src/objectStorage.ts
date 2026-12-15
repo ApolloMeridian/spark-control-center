@@ -201,7 +201,9 @@ async function request<T>(
   }
   return response.json() as Promise<T>;
 }
+import {auditParams,type AuditQuery} from './auditQuery';
 const apiService = {
+ auditPage:(f:AuditQuery)=>request<{items:StorageOperation[];total:number}>('/operations?'+auditParams(f)),
   info: () => request<StorageInfo>("/connections"),
   list: (
     t: StorageTarget,
@@ -641,6 +643,10 @@ const mockService: typeof apiService = {
     return {};
   },
   operations: async () => audits,
+ auditPage:async f=>{
+ const items=audits.filter(x=>(!f.q||JSON.stringify(x).toLowerCase().includes(f.q.toLowerCase()))&&(!f.operator||x.user===f.operator)&&(!f.operation||x.action===f.operation)&&(!f.result||x.result===f.result)&&(!f.tenant||x.tenantId===f.tenant)&&(!f.from||x.created>=f.from)&&(!f.to||x.created<=f.to))
+ return {items:items.slice((f.page-1)*f.pageSize,f.page*f.pageSize),total:items.length}
+ },
   download: (t) => {
     check(t, "download");
     const x = fixture[keyOf(t)];

@@ -56,6 +56,7 @@ export interface WorkflowVersion {
   createdAt: string;
 }
 export interface TaskRun {
+ applicationUid?:string;
   id: string;
   runId: string;
   projectId: string;
@@ -252,6 +253,8 @@ export const workflowService = {
       count: 10,
       ...window,
     }),
+  counts:(project:string)=>workflowRequest<{active:number;success:number}>(projectPath(project)+'/runs?counts=true'),
+  history:<T extends WorkflowRun|TaskRun>(project:string,tasks:boolean,params:URLSearchParams)=>workflowRequest<{items:T[];total:number}>(projectPath(project)+(tasks?'/task-runs?':'/runs?')+params.toString()),
   runs: (project: string) =>
     workflowRequest<WorkflowRun[]>(`${projectPath(project)}/runs`),
   taskRuns: (project: string) =>

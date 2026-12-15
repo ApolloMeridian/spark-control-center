@@ -36,6 +36,23 @@ func TestFailedTaskNameDoesNotClaimApplicationTenant(t *testing.T) {
 	if len(run.Tasks) == 0 {
 		t.Fatal("no task")
 	}
+	counts, e := s.RunCounts(ctx, user, project.ID)
+	if e != nil || counts["active"] != 1 {
+		t.Fatal(counts, e)
+	}
+	for _, tasks := range []bool{false, true} {
+		f := domain.PageFilter{Workflow: flow.ID, Page: 1, Size: 1}
+		page, e := s.QueryRuns(ctx, user, project.ID, tasks, f)
+		if e != nil || page.Total != 1 || len(page.Items) != 1 {
+			t.Fatal(page, e)
+		}
+		restricted := user
+		restricted.Namespaces = []string{"elsewhere"}
+		page, e = s.QueryRuns(ctx, restricted, project.ID, tasks, f)
+		if e != nil || page.Total != 0 {
+			t.Fatal(page, e)
+		}
+	}
 	task := run.Tasks[0]
 	if _, err = s.pool.Exec(ctx, `UPDATE workflow_task_runs SET state='failed',data=jsonb_set(data,'{applicationName}','"external-app"'::jsonb) WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)

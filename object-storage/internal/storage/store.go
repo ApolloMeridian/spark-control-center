@@ -193,6 +193,16 @@ func (s *Store) Clean(ctx context.Context, days int) error {
 	return e
 }
 func (s *Store) Operations(ctx context.Context, u Identity, grants []Grant) ([]Operation, error) {
+	return s.operationPage(ctx, u, grants, &operationFilter{size: 200, page: 1})
+}
+
+type operationFilter struct {
+	page, size, total                int
+	q, action, result, actor, tenant string
+	from, to                         *time.Time
+}
+
+func (s *Store) operationPage(ctx context.Context, u Identity, grants []Grant, f *operationFilter) ([]Operation, error) {
 	connections, buckets, prefixes := []string{}, []string{}, []string{}
 	for _, g := range grants {
 		if g.UserID == u.ID && g.Tenant == u.Tenant && ValidPrefix(g.Prefix) &&
@@ -207,19 +217,23 @@ func (s *Store) Operations(ctx context.Context, u Identity, grants []Grant) ([]O
 		return out, nil
 	}
 	// Apply the viewer's storage scope before the limit so unrelated activity cannot hide visible records.
-	rows, e := s.Pool.Query(ctx, `SELECT id,username,tenant_id,action,connection_id,bucket,object_key,target_key,result,created_at
+	rows, e := s.Pool.Query(ctx, `SELECT id,username,tenant_id,action,connection_id,bucket,object_key,target_key,result,created_at,count(*) OVER()
 		FROM object_storage_operations AS operation
 		WHERE ($1 OR (tenant_id=$2 AND user_id=$3)) AND EXISTS (
 			SELECT 1 FROM unnest($4::text[], $5::text[], $6::text[]) AS scope(connection_id,bucket,prefix)
 			WHERE scope.connection_id=operation.connection_id AND scope.bucket=operation.bucket AND starts_with(operation.object_key,scope.prefix)
-		) ORDER BY created_at DESC,id DESC LIMIT 200`, u.Role == "admin", u.Tenant, u.ID, connections, buckets, prefixes)
+		)
+ AND ($7='' OR strpos(lower(concat_ws(' ',id,connection_id,bucket,object_key,username,action,result,tenant_id)),lower($7))>0)
+ AND ($8='' OR action=$8) AND ($9='' OR result=$9) AND ($10='' OR username=$10) AND ($11='' OR tenant_id=$11)
+ AND ($12::timestamptz IS NULL OR created_at>=$12) AND ($13::timestamptz IS NULL OR created_at<=$13)
+ ORDER BY created_at DESC,id DESC LIMIT $14 OFFSET $15`, u.Role == "admin", u.Tenant, u.ID, connections, buckets, prefixes, f.q, f.action, f.result, f.actor, f.tenant, f.from, f.to, f.size, (f.page-1)*f.size)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var x Operation
-		if e = rows.Scan(&x.ID, &x.User, &x.Tenant, &x.Action, &x.Connection, &x.Bucket, &x.Key, &x.Target, &x.Result, &x.Created); e != nil {
+		if e = rows.Scan(&x.ID, &x.User, &x.Tenant, &x.Action, &x.Connection, &x.Bucket, &x.Key, &x.Target, &x.Result, &x.Created, &f.total); e != nil {
 			return nil, e
 		}
 		out = append(out, x)

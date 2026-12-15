@@ -73,6 +73,7 @@ type WorkflowRun struct {
 	Tasks       []TaskRun `json:"tasks"`
 }
 type TaskRun struct {
+	ApplicationUID  string `json:"applicationUid,omitempty"`
 	CancelRequested bool   `json:"cancelRequested,omitempty"`
 	TimedOut        bool   `json:"timedOut,omitempty"`
 	ID              string `json:"id"`

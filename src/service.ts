@@ -9,6 +9,7 @@ const APPS_KEY = 'spark-console-mock-applications';
 const AUDIT_KEY = 'spark-console-mock-audit';
 const TEMPLATES_KEY = 'spark-console-mock-templates';
 const ALERT_RULES_KEY = 'spark-console-mock-alert-rules';
+import {matchesScope} from './overviewFilters';
 const wait = (ms = 220) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function cloneSeed() { return JSON.parse(JSON.stringify(seedApplications)) as SparkApplication[]; }
@@ -23,7 +24,7 @@ function readTemplates() { return JSON.parse(localStorage.getItem(TEMPLATES_KEY)
 function matches(app: SparkApplication, filters: ApplicationFilters = {}) {
   const keyword = filters.keyword?.toLowerCase().trim();
   return (!keyword || [app.name, app.owner].some((value) => value.toLowerCase().includes(keyword)))
-    && (!filters.state || app.state === filters.state)
+    && matchesScope(app,filters)
     && (!filters.owner || app.owner === filters.owner)
     && (!filters.namespace || app.namespace === filters.namespace);
 }
@@ -65,7 +66,8 @@ export class MockSparkApplicationService implements SparkApplicationService {
     return direction === 'backward' ? entries.reverse() : entries;
   }
   async getSummary(filters: ApplicationFilters = {}): Promise<DashboardSummary> {
-    const apps = await this.listApplications(filters);
+    const all = await this.listApplications(filters);
+ const apps=all.filter(a=>!a.historical);
     const requested = { cpu: 0, memoryGiB: 0 }; const used = { cpu: 0, memoryGiB: 0 };
     const pool = (): OverviewPoolUsage => ({ requested: { cpu: 0, memoryGiB: 0 }, used: { cpu: 0, memoryGiB: 0 }, metricsAvailable: true });
     const resourcePools = { fixed: pool(), elastic: pool() };
@@ -108,9 +110,9 @@ export class MockSparkApplicationService implements SparkApplicationService {
     allocate(resourcePools.elastic, 192, 1536, 28, 224);
     const to = filters.to ? new Date(filters.to) : new Date();
     const from = filters.from ? new Date(filters.from) : new Date(to.getTime() - runtimeConfig.dashboard.defaultHistoryDays * 86400000);
-    const submitted = apps.filter((app) => { const time = new Date(app.createdAt); return time >= from && time <= to; }).length;
-    const failed = apps.filter((app) => ['FAILED', 'SUBMISSION_FAILED'].includes(app.state) && app.finishedAt && new Date(app.finishedAt) >= from && new Date(app.finishedAt) <= to).length;
-    return { total: apps.length, byState, requested, used, capacity: { cpu: 300, memoryGiB: 2400 }, resourcePools, metricsAvailable: true, nodePools: { baseline, autoscale, pending }, history: { submitted, failed, from: from.toISOString(), to: to.toISOString() } };
+    const submitted = all.filter((app) => { const time = new Date(app.createdAt); return time >= from && time <= to; }).length;
+    const failed = all.filter((app) => ['FAILED', 'SUBMISSION_FAILED'].includes(app.state) && app.finishedAt && new Date(app.finishedAt) >= from && new Date(app.finishedAt) <= to).length;
+    return { applications:apps,total: apps.length, byState, requested, used, capacity: { cpu: 300, memoryGiB: 2400 }, resourcePools, metricsAvailable: true, nodePools: { baseline, autoscale, pending }, history: { submitted, failed, from: from.toISOString(), to: to.toISOString() } };
   }
   async getAudit() { await wait(150); return readAudit().sort((a, b) => b.timestamp.localeCompare(a.timestamp)); }
   async submitApplication(namespace: string, yaml: string, operator: string) {
@@ -157,7 +159,7 @@ export class MockSparkApplicationService implements SparkApplicationService {
     if (!app) throw new Error('Application not found');
     if (app.historical) throw new Error('Application instance is archived');
     if (!['RUNNING', 'SUBMITTED'].includes(app.state)) throw new Error('Only RUNNING or SUBMITTED applications can be killed');
-    const audit: OperationAudit = { id: `op-${Date.now()}`, applicationName: name, namespace, operator, operation: 'KILL', reason, timestamp: new Date().toISOString(), result: 'SUCCESS', message: 'Driver pod terminated and retained; executor pods cleaned; SparkApplication retained (mock)' };
+    const audit: OperationAudit = { id: `op-${Date.now()}`, applicationName: app.name, namespace, operator, operation: 'KILL', reason, timestamp: new Date().toISOString(), result: 'SUCCESS', message: 'Driver pod terminated and retained; executor pods cleaned; SparkApplication retained (mock)' };
     app.state = 'FAILED'; app.finishedAt = new Date().toISOString(); app.errorMessage = 'Driver was terminated and retained for diagnostics'; app.sparkUiAvailable = false; app.executors = []; app.driver.current = undefined;
     localStorage.setItem(APPS_KEY, JSON.stringify(apps)); localStorage.setItem(AUDIT_KEY, JSON.stringify([audit, ...readAudit()])); return audit;
   }
@@ -167,7 +169,7 @@ export class MockSparkApplicationService implements SparkApplicationService {
     const app = apps[index];
     if (app.historical) throw new Error('Application instance is archived');
     if (!['COMPLETED', 'FAILED', 'SUBMISSION_FAILED', 'KILLED'].includes(app.state)) throw new Error('Only terminal applications can be deleted');
-    const audit: OperationAudit = { id: `op-${Date.now()}`, applicationName: name, namespace, operator, operation: 'DELETE', reason, timestamp: new Date().toISOString(), result: 'SUCCESS', message: 'Terminal SparkApplication deletion accepted by Kubernetes API (mock)' };
+    const audit: OperationAudit = { id: `op-${Date.now()}`, applicationName: app.name, namespace, operator, operation: 'DELETE', reason, timestamp: new Date().toISOString(), result: 'SUCCESS', message: 'Terminal SparkApplication deletion accepted by Kubernetes API (mock)' };
     app.historical = true; app.sparkUiAvailable = false; app.lastObservedAt = new Date().toISOString();
     localStorage.setItem(APPS_KEY, JSON.stringify(apps)); localStorage.setItem(AUDIT_KEY, JSON.stringify([audit, ...readAudit()])); return audit;
   }
@@ -221,7 +223,7 @@ export class ApiSparkApplicationService implements SparkApplicationService {
 
   listApplications(filters: ApplicationFilters = {}) { return this.request<SparkApplication[]>(`/v1/applications${this.query(filters)}`); }
   getSummary(filters: ApplicationFilters = {}) { return this.request<DashboardSummary>(`/v1/dashboard/summary${this.query(filters)}`); }
-  getApplication(namespace: string, name: string) { return this.request<SparkApplication>(`/v1/namespaces/${encodeURIComponent(namespace)}/applications/${encodeURIComponent(name)}`); }
+  getApplication(namespace: string, name: string, section='summary') { return this.request<SparkApplication>(`/v1/namespaces/${encodeURIComponent(namespace)}/applications/${encodeURIComponent(name)}?section=${section}`); }
   getDriverLogs(namespace: string, name: string, query: DriverLogQuery) {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([key, value]) => { if (value !== undefined) params.set(key, String(value)); });
@@ -291,7 +293,14 @@ async function managementRequest<T>(path: string, init?: RequestInit): Promise<T
 
 function filterQuery(filters: ApplicationFilters) { const params = new URLSearchParams(); Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== '') params.set(key, String(value)); }); return params.toString(); }
 
+import {auditParams,type AuditQuery} from './auditQuery';
+import {filterAudit} from './audit';
 class OperationsService {
+ async auditPage(f:AuditQuery){
+ if(runtimeConfig.dataMode!=='mock')return managementRequest<{items:OperationAudit[];total:number}>('/v1/audit?'+auditParams(f));
+ const items=filterAudit(await sparkService.getAudit(),{...f,query:f.q||''}).filter(x=>(!f.from||x.timestamp>=f.from)&&(!f.to||x.timestamp<=f.to))
+ return {items:items.slice((f.page-1)*f.pageSize,f.page*f.pageSize),total:items.length}
+ }
   async templateVersionAction(id: string, version: number, remove: boolean) {
     if (runtimeConfig.dataMode !== 'mock') return managementRequest<ApplicationTemplate>(`/v1/templates/${encodeURIComponent(id)}/versions/${version}${remove ? '' : '/restore'}`, { method: remove ? 'DELETE' : 'POST', body: remove ? undefined : '{}' });
     const items = readTemplates(); const item = items.find(x => x.id === id); if (!item) throw new Error('Template not found');
@@ -313,8 +322,8 @@ class OperationsService {
   async renderTemplate(id: string, values: Record<string, string>) { if (runtimeConfig.dataMode === 'mock') { const item = await this.getTemplate(id); const manifest = renderTemplateManifest(item.manifest, item.namespace, item.parameters, values); return { name: values.name || item.name, namespace: item.namespace, originalYaml: item.manifest, serverYaml: manifest, warnings: [], dryRunAccepted: false }; } return managementRequest<ManifestPreview>(`/v1/templates/${encodeURIComponent(id)}/render`, { method: 'POST', body: JSON.stringify({ values }) }); }
   listFavorites() { return runtimeConfig.dataMode === 'mock' ? Promise.resolve(JSON.parse(localStorage.getItem('spark-console-favorites') || '[]') as ApplicationFavorite[]) : managementRequest<ApplicationFavorite[]>('/v1/favorites'); }
   setFavorite(namespace: string, application: string, favorite: boolean) { if (runtimeConfig.dataMode === 'mock') { const items = JSON.parse(localStorage.getItem('spark-console-favorites') || '[]') as ApplicationFavorite[]; const next = favorite ? [...items.filter((x) => x.namespace !== namespace || x.application !== application), { namespace, application }] : items.filter((x) => x.namespace !== namespace || x.application !== application); localStorage.setItem('spark-console-favorites', JSON.stringify(next)); return Promise.resolve(); } return managementRequest<void>(`/v1/namespaces/${encodeURIComponent(namespace)}/applications/${encodeURIComponent(application)}/favorite`, { method: 'PUT', body: JSON.stringify({ favorite }) }); }
-  async batchPreview(operation: 'kill' | 'delete', items: BatchActionItem[]) { if (runtimeConfig.dataMode === 'mock') { return Promise.all(items.map(async (item) => { const app = await sparkService.getApplication(item.namespace, item.name); const allowed = operation === 'kill' ? ['RUNNING', 'SUBMITTED'].includes(app.state) : ['COMPLETED', 'FAILED', 'SUBMISSION_FAILED', 'KILLED'].includes(app.state); return { ...item, allowed, reason: allowed ? undefined : `Application state ${app.state} is not eligible` }; })); } return managementRequest<BatchActionItem[]>('/v1/applications/batch/preview', { method: 'POST', body: JSON.stringify({ operation, items }) }); }
-  async batchExecute(operation: 'kill' | 'delete', items: BatchActionItem[], reason: string) { if (runtimeConfig.dataMode === 'mock') { const audits: OperationAudit[] = []; for (const item of items) { try { audits.push(operation === 'kill' ? await sparkService.killApplication(item.namespace, item.name, 'demo-user', reason) : await sparkService.deleteApplication(item.namespace, item.name, 'demo-user', reason)); } catch (error) { audits.push({ id: `op-${Date.now()}-${audits.length}`, applicationName: item.name, namespace: item.namespace, operator: 'demo-user', operation: operation.toUpperCase() as 'KILL' | 'DELETE', reason, timestamp: new Date().toISOString(), result: 'FAILED', message: error instanceof Error ? error.message : String(error) }); } } return { operation: operation.toUpperCase(), items: audits } as BatchActionResult; } return managementRequest<BatchActionResult>('/v1/applications/batch/execute', { method: 'POST', body: JSON.stringify({ operation, items, reason }) }); }
+  async batchPreview(operation: 'kill' | 'delete', items: BatchActionItem[]) { if (runtimeConfig.dataMode === 'mock') { return Promise.all(items.map(async (item) => { const app = await sparkService.getApplication(item.namespace, item.uid||item.name); const allowed = operation === 'kill' ? ['RUNNING', 'SUBMITTED'].includes(app.state) : ['COMPLETED', 'FAILED', 'SUBMISSION_FAILED', 'KILLED'].includes(app.state); return { ...item, uid:app.id, allowed:allowed&&!app.historical, reason: allowed ? undefined : `Application state ${app.state} is not eligible` }; })); } return managementRequest<BatchActionItem[]>('/v1/applications/batch/preview', { method: 'POST', body: JSON.stringify({ operation, items }) }); }
+  async batchExecute(operation: 'kill' | 'delete', items: BatchActionItem[], reason: string) { if (runtimeConfig.dataMode === 'mock') { const audits: OperationAudit[] = []; for (const item of items) { try { audits.push(operation === 'kill' ? await sparkService.killApplication(item.namespace, item.uid||item.name, 'demo-user', reason) : await sparkService.deleteApplication(item.namespace, item.uid||item.name, 'demo-user', reason)); } catch (error) { audits.push({ id: `op-${Date.now()}-${audits.length}`, applicationName: item.name, namespace: item.namespace, operator: 'demo-user', operation: operation.toUpperCase() as 'KILL' | 'DELETE', reason, timestamp: new Date().toISOString(), result: 'FAILED', message: error instanceof Error ? error.message : String(error) }); } } return { operation: operation.toUpperCase(), items: audits } as BatchActionResult; } return managementRequest<BatchActionResult>('/v1/applications/batch/execute', { method: 'POST', body: JSON.stringify({ operation, items, reason }) }); }
   listAlerts() { return runtimeConfig.dataMode === 'mock' ? Promise.resolve([{ id: 'alert-image-pull', ruleId: 'rule-retries', ruleName: 'Repeated retries', namespace: 'spark-prod', applicationName: 'image-pull-demo', fingerprint: 'image-pull-backoff', severity: 'error', status: 'active', summary: 'Repeated Kubernetes failures or retries detected', evidence: ['failure event count=14', 'ImagePullBackOff'], confidence: 'high', recommendation: 'Verify the image name, registry reachability, and imagePullSecrets.', firstSeenAt: '2026-09-28T02:00:00Z', lastSeenAt: '2026-09-28T02:12:00Z' }] as ApplicationAlert[]) : managementRequest<ApplicationAlert[]>('/v1/alerts'); }
   updateAlert(id: string, status: 'active' | 'acknowledged' | 'silenced', silencedUntil?: string) { if (runtimeConfig.dataMode === 'mock') return Promise.resolve(); return managementRequest<void>(`/v1/alerts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ status, silencedUntil }) }); }
   listAlertRules() { if (runtimeConfig.dataMode === 'mock') { const seed = [{ id: 'rule-retries', name: 'Repeated retries', type: 'retries', namespaces: ['spark-prod'], enabled: true, version: 2, minimumRetries: 3, severity: 'error', notifyWebhook: true, createdBy: 'platform-admin', createdAt: '2026-09-20T08:00:00Z', updatedAt: '2026-09-28T02:00:00Z' }] as AlertRule[]; return Promise.resolve(JSON.parse(localStorage.getItem(ALERT_RULES_KEY) || JSON.stringify(seed)) as AlertRule[]); } return managementRequest<AlertRule[]>('/v1/alert-rules'); }

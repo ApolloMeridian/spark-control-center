@@ -41,7 +41,7 @@ import dayjs from "dayjs";
 import { useAuth } from "../auth";
 import { useI18n } from "../i18n";
 import { PageHeader } from "../components/PageHeader";
-import { WorkflowEditor, WorkflowGraph } from "../components/WorkflowEditor";
+import { WorkflowEditor } from "../components/WorkflowEditor";
 import { CronEditor } from "../components/CronEditor";
 import { runtimeConfig } from "../runtimeConfig";
 import { operationsService } from "../service";
@@ -53,42 +53,12 @@ import {
   workflowService as api,
   type Project,
   type Workflow,
-  type WorkflowRun,
   type WorkflowSchedule,
   type WorkflowVersion,
-  type TaskRun,
   type Tenant,
-  type BackfillRequest,
 } from "../workflows";
 
-const colors: Record<string, string> = {
-  queued: "default",
-  running: "blue",
-  paused: "orange",
-  succeeded: "green",
-  failed: "red",
-  cancelled: "default",
-  skipped: "orange",
-  discarded: "default",
-  cancelling: "orange",
-};
-const terminal = (state: string) =>
-  ["succeeded", "failed", "cancelled", "discarded"].includes(state);
-function Status({ value, en }: { value: string; en: boolean }) {
-  const labels: Record<string, string> = {
-    queued: "排队",
-    running: "运行中",
-    paused: "暂停",
-    succeeded: "成功",
-    failed: "失败",
-    cancelled: "已终止",
-    skipped: "跳过",
-    discarded: "已抛弃",
-    cancelling: "终止中",
-  };
-  return <Tag color={colors[value]}>{en ? value : labels[value] || value}</Tag>;
-}
-
+import {WorkflowHistory} from '../components/WorkflowHistory';
 export function WorkflowsPage() {
   const { locale } = useI18n();
   const en = locale === "en-US";
@@ -114,11 +84,7 @@ export function WorkflowsPage() {
   const [flows, setFlows] = useState<Workflow[]>([]);
   currentProject.current = project;
   const [schedules, setSchedules] = useState<WorkflowSchedule[]>([]);
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
-  const [tasks, setTasks] = useState<TaskRun[]>([]);
-  const [backfillRequests, setBackfillRequests] = useState<BackfillRequest[]>(
-    [],
-  );
+  const [counts,setCounts]=useState({active:0,success:0});
   const [templates, setTemplates] = useState<ApplicationTemplate[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -146,7 +112,7 @@ export function WorkflowsPage() {
   const [versions, setVersions] = useState<WorkflowVersion[]>([]);
   const [snapshot, setSnapshot] = useState("");
   const [viewingVersion, setViewingVersion] = useState<WorkflowVersion>();
-  const [runDetail, setRunDetail] = useState<WorkflowRun>();
+
   const [triggerFlow, setTriggerFlow] = useState<Workflow>();
   const [triggerValues, setTriggerValues] = useState<
     Record<string, Record<string, string>>
@@ -178,11 +144,6 @@ export function WorkflowsPage() {
     backfillDirection,
     backfillFailurePolicy,
   ]);
-  const [filterStatus, setFilterStatus] = useState<string>();
-  const [filterFlow, setFilterFlow] = useState<string>();
-  const [filterTrigger, setFilterTrigger] = useState<string>();
-  const [filterUser, setFilterUser] = useState("");
-  const [filterRange, setFilterRange] = useState<[string, string]>();
   const activeTab =
     location.pathname === "/schedules"
       ? "schedules"
@@ -214,11 +175,7 @@ export function WorkflowsPage() {
     if (!projectsReady) return;
     if (!project || !projects.some((p) => p.id === project)) {
       setFlows([]);
-      setRuns([]);
-      setTasks([]);
-      setBackfillRequests([]);
-      setSchedules([]);
-      setRunDetail(undefined);
+      setSchedules([]);setCounts({active:0,success:0});
       setLoading(false);
       setError("");
       return;
@@ -226,13 +183,7 @@ export function WorkflowsPage() {
     setLoading(true);
     setError("");
     try {
-      const [f, s, r, t, b] = await Promise.all([
-        api.workflows(project),
-        api.schedules(project),
-        api.runs(project),
-        api.taskRuns(project),
-        api.backfills(project),
-      ]);
+      const [f,s,c]=await Promise.all([api.workflows(project),api.schedules(project),api.counts(project)]);
       if (
         revision !== loadRevision.current ||
         currentProject.current !== project
@@ -240,10 +191,7 @@ export function WorkflowsPage() {
         return;
       setFlows(f);
       setSchedules(s);
-      setRuns(r);
-      setTasks(t);
-      setBackfillRequests(b);
-      setRunDetail((old) => (old ? r.find((x) => x.id === old.id) : undefined));
+      setCounts(c);
     } catch (e) {
       if (
         revision !== loadRevision.current ||
@@ -264,7 +212,7 @@ export function WorkflowsPage() {
         if (active) setTenants(items);
       })
       .catch(() => undefined);
-    void operationsService
+    if(runtimeConfig.features.templates)void operationsService
       .listTemplates()
       .then(setTemplates)
       .catch(() => undefined);
@@ -280,11 +228,21 @@ export function WorkflowsPage() {
   }, [project, projectKey]);
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      void load();
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [load]);
+    let busy=false;
+    const update=async()=>{
+      if(document.hidden||!project||!projectsReady||busy)return
+      busy=true;
+      const revision=loadRevision.current;
+      try{
+       const [stats,next]=await Promise.all([api.counts(project),activeTab==='schedules'?api.schedules(project):undefined]);
+       if(revision===loadRevision.current&&project===currentProject.current){setCounts(stats);if(next)setSchedules(next)}
+      }catch(e){if(revision===loadRevision.current)setError(String(e))}
+      finally{busy=false}
+    }
+    const timer=setInterval(update,15000)
+    document.addEventListener('visibilitychange',update)
+    return ()=>{++loadRevision.current;clearInterval(timer);document.removeEventListener('visibilitychange',update)}
+  }, [load,activeTab,project,projectsReady]);
   const execute = async (operation: () => Promise<unknown>) => {
     try {
       await operation();
@@ -323,424 +281,6 @@ export function WorkflowsPage() {
     }
   };
   const selectedProject = projects.find((p) => p.id === project);
-  const filteredRuns = runs.filter(
-    (r) =>
-      (!filterStatus || r.status === filterStatus) &&
-      (!filterFlow || r.workflowId === filterFlow) &&
-      (!filterTrigger || r.trigger === filterTrigger) &&
-      (!filterUser || r.createdBy.includes(filterUser)) &&
-      (!filterRange ||
-        (r.createdAt >= filterRange[0] && r.createdAt <= filterRange[1])),
-  );
-  const allowedRunIds = new Set(filteredRuns.map((r) => r.id));
-  const filteredTasks = tasks.filter((t) => allowedRunIds.has(t.runId));
-  const taskColumns = [
-    {
-      title: en ? "Task instance" : "任务实例",
-      dataIndex: "name",
-      width: 350,
-      ellipsis: true,
-    },
-    {
-      title: en ? "Status" : "状态",
-      dataIndex: "status",
-      width: 110,
-      render: (v: string) => <Status value={v} en={en} />,
-    },
-    { title: en ? "Attempt" : "尝试", dataIndex: "attempt", width: 85 },
-    {
-      title: "SparkApplication",
-      width: 250,
-      render: (_: unknown, t: TaskRun) => (
-        <Button
-          type="link"
-          title={t.applicationName}
-          style={{ maxWidth: "100%" }}
-          onClick={() =>
-            navigate(
-              `/applications/${encodeURIComponent(t.namespace)}/${encodeURIComponent(t.applicationName)}`,
-            )
-          }
-        >
-          <span
-            style={{
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {t.applicationName}
-          </span>
-        </Button>
-      ),
-    },
-    {
-      title: en ? "Started" : "开始时间",
-      dataIndex: "startedAt",
-      width: 175,
-      render: (v: string) => formatTimestamp(v),
-    },
-    {
-      title: en ? "Finished" : "完成时间",
-      dataIndex: "finishedAt",
-      width: 175,
-      render: (v: string) => formatTimestamp(v),
-    },
-    {
-      title: en ? "Message" : "消息",
-      dataIndex: "message",
-      width: 230,
-      ellipsis: true,
-    },
-  ];
-  const histories = (
-    <>
-      <Space wrap className="workflow-history-filters">
-        <Select
-          allowClear
-          placeholder={en ? "Workflow" : "工作流"}
-          value={filterFlow}
-          onChange={setFilterFlow}
-          style={{ width: 180 }}
-          options={flows.map((f) => ({ value: f.id, label: f.name }))}
-        />
-        <Select
-          allowClear
-          placeholder={en ? "Status" : "状态"}
-          value={filterStatus}
-          onChange={setFilterStatus}
-          style={{ width: 150 }}
-          options={Object.keys(colors).map((value) => ({
-            value,
-            label: value,
-          }))}
-        />
-        <Select
-          allowClear
-          placeholder={en ? "Trigger" : "触发来源"}
-          value={filterTrigger}
-          onChange={setFilterTrigger}
-          style={{ width: 140 }}
-          options={["manual", "schedule", "backfill"].map((value) => ({
-            value,
-            label: value,
-          }))}
-        />
-        <Input
-          placeholder={en ? "Operator" : "操作人"}
-          value={filterUser}
-          onChange={(e) => setFilterUser(e.target.value)}
-          style={{ width: 150 }}
-        />
-        <DatePicker.RangePicker
-          showTime
-          onChange={(values) =>
-            setFilterRange(
-              values?.[0] && values[1]
-                ? [values[0].toISOString(), values[1].toISOString()]
-                : undefined,
-            )
-          }
-        />
-        <Button
-          onClick={() => {
-            setFilterFlow(undefined);
-            setFilterStatus(undefined);
-            setFilterTrigger(undefined);
-            setFilterUser("");
-            setFilterRange(undefined);
-          }}
-        >
-          {en ? "Reset" : "重置"}
-        </Button>
-      </Space>
-      <Tabs
-        defaultActiveKey="workflow"
-        items={[
-          {
-            key: "backfills",
-            label: en ? "Backfill requests" : "补数请求",
-            children: (
-              <>
-                <Alert
-                  type="info"
-                  showIcon
-                  message={
-                    en
-                      ? "The whole range is persisted and generated in batches. Cancel stops future generation only; existing instances remain in execution history."
-                      : "整个范围持久化后分批生成实例。取消只停止后续生成，已生成的实例仍保留在执行历史中。"
-                  }
-                />
-                <Table
-                  rowKey="id"
-                  dataSource={backfillRequests}
-                  loading={loading}
-                  scroll={{ x: 1100 }}
-                  pagination={{ pageSize: 10 }}
-                  columns={[
-                    {
-                      title: en ? "Workflow" : "工作流",
-                      dataIndex: "workflowName",
-                      width: 200,
-                    },
-                    {
-                      title: en ? "Version" : "版本",
-                      dataIndex: "version",
-                      render: (v) => `v${v}`,
-                      width: 80,
-                    },
-                    {
-                      title: en ? "Status" : "状态",
-                      dataIndex: "status",
-                      render: (v) => (
-                        <Tag>
-                          {en
-                            ? v
-                            : (
-                                {
-                                  queued: "排队",
-                                  completed: "生成完成",
-                                  blocked: "已阻断",
-                                  failed: "已失败",
-                                  cancelled: "已取消",
-                                } as Record<string, string>
-                              )[v] || v}
-                        </Tag>
-                      ),
-                      width: 120,
-                    },
-                    {
-                      title: en ? "Created instances" : "已生成实例",
-                      dataIndex: "createdCount",
-                      width: 120,
-                    },
-                    { title: "Cron", dataIndex: "cron", width: 150 },
-                    {
-                      title: en ? "Order" : "顺序",
-                      dataIndex: "direction",
-                      width: 100,
-                      render: (v) =>
-                        en ? v : v === "backward" ? "倒序" : "正序",
-                    },
-                    {
-                      title: en ? "On failure" : "失败策略",
-                      dataIndex: "failurePolicy",
-                      width: 140,
-                      render: (v) =>
-                        en ? v : v === "continue" ? "继续补数" : "停止补数",
-                    },
-                    {
-                      title: en ? "Next logical time" : "下个基准时间",
-                      render: (_, b) =>
-                        b.status === "queued" ? formatTimestamp(b.nextAt) : "—",
-                      width: 180,
-                    },
-                    {
-                      title: en ? "End" : "结束",
-                      dataIndex: "endsAt",
-                      render: (v) => formatTimestamp(v),
-                      width: 180,
-                    },
-                    {
-                      title: en ? "Error" : "错误",
-                      dataIndex: "error",
-                      width: 220,
-                    },
-                    {
-                      title: en ? "Actions" : "操作",
-                      width: 120,
-                      fixed: "right",
-                      render: (_, b) =>
-                        admin && (
-                          <Popconfirm
-                            title={
-                              en
-                                ? "Stop generating remaining instances?"
-                                : "停止生成剩余实例？"
-                            }
-                            onConfirm={() =>
-                              execute(() => api.cancelBackfill(project, b.id))
-                            }
-                          >
-                            <Button
-                              danger
-                              size="small"
-                              disabled={
-                                !["queued", "blocked"].includes(b.status)
-                              }
-                            >
-                              {en ? "Cancel" : "取消"}
-                            </Button>
-                          </Popconfirm>
-                        ),
-                    },
-                  ]}
-                />
-              </>
-            ),
-          },
-          {
-            key: "workflow",
-            label: en ? "Workflow execution history" : "工作流执行历史",
-            children: (
-              <Table
-                rowKey="id"
-                dataSource={filteredRuns}
-                loading={loading}
-                scroll={{ x: 1250 }}
-                pagination={{ pageSize: 15 }}
-                columns={[
-                  {
-                    title: en ? "Workflow instance" : "工作流实例",
-                    dataIndex: "name",
-                    width: 310,
-                    ellipsis: true,
-                    render: (v: string, r: WorkflowRun) => (
-                      <Button type="link" onClick={() => setRunDetail(r)}>
-                        {v}
-                      </Button>
-                    ),
-                  },
-                  {
-                    title: en ? "Status" : "状态",
-                    dataIndex: "status",
-                    width: 110,
-                    render: (v: string) => <Status value={v} en={en} />,
-                  },
-                  {
-                    title: en ? "Version" : "版本",
-                    dataIndex: "version",
-                    width: 80,
-                    render: (v: number) => `v${v}`,
-                  },
-                  {
-                    title: en ? "Trigger" : "触发来源",
-                    dataIndex: "trigger",
-                    width: 100,
-                  },
-                  {
-                    title: en ? "Logical time" : "基准时间",
-                    dataIndex: "scheduledAt",
-                    width: 175,
-                    render: (v: string) => formatTimestamp(v),
-                  },
-                  {
-                    title: en ? "Created" : "创建时间",
-                    dataIndex: "createdAt",
-                    width: 175,
-                    render: (v: string) => formatTimestamp(v),
-                  },
-                  {
-                    title: en ? "Operator" : "操作人",
-                    dataIndex: "createdBy",
-                    width: 120,
-                  },
-                  {
-                    title: en ? "Actions" : "操作",
-                    fixed: "right",
-                    width: 210,
-                    render: (_: unknown, r: WorkflowRun) =>
-                      admin && (
-                        <Space wrap size={4}>
-                          {!terminal(r.status) && r.status !== "cancelling" && (
-                            <>
-                              <Button
-                                size="small"
-                                onClick={() =>
-                                  execute(() =>
-                                    api.runAction(
-                                      project,
-                                      r.id,
-                                      r.status === "paused"
-                                        ? "resume"
-                                        : "pause",
-                                    ),
-                                  )
-                                }
-                              >
-                                {r.status === "paused"
-                                  ? en
-                                    ? "Resume"
-                                    : "恢复"
-                                  : en
-                                    ? "Pause"
-                                    : "暂停"}
-                              </Button>
-                              <Popconfirm
-                                title={
-                                  en
-                                    ? "Cancel this execution and stop its tasks?"
-                                    : "终止此实例及其运行中的任务？"
-                                }
-                                onConfirm={() =>
-                                  execute(() =>
-                                    api.runAction(project, r.id, "cancel"),
-                                  )
-                                }
-                              >
-                                <Button size="small" danger>
-                                  {en ? "Cancel" : "终止"}
-                                </Button>
-                              </Popconfirm>
-                            </>
-                          )}
-                          {r.status === "failed" && (
-                            <Button
-                              size="small"
-                              onClick={() =>
-                                execute(() =>
-                                  api.runAction(project, r.id, "rerun_failed"),
-                                )
-                              }
-                            >
-                              {en ? "Rerun failed" : "重跑失败节点"}
-                            </Button>
-                          )}
-                          {terminal(r.status) && (
-                            <Popconfirm
-                              title={
-                                en
-                                  ? "Delete execution history? SparkApplications are retained."
-                                  : "删除执行历史？SparkApplication 将保留。"
-                              }
-                              onConfirm={() =>
-                                execute(() =>
-                                  api.runAction(project, r.id, "delete"),
-                                )
-                              }
-                            >
-                              <Button
-                                size="small"
-                                danger
-                                icon={<DeleteOutlined />}
-                              />
-                            </Popconfirm>
-                          )}
-                        </Space>
-                      ),
-                  },
-                ]}
-              />
-            ),
-          },
-          {
-            key: "tasks",
-            label: en ? "Task execution history" : "任务执行历史",
-            children: (
-              <Table
-                rowKey="id"
-                dataSource={filteredTasks}
-                loading={loading}
-                columns={taskColumns}
-                scroll={{ x: 1300 }}
-                pagination={{ pageSize: 20 }}
-              />
-            ),
-          },
-        ]}
-      />
-    </>
-  );
   return (
     <>
       <PageHeader
@@ -809,8 +349,7 @@ export function WorkflowsPage() {
             options={projects.map((p) => ({ value: p.id, label: p.name }))}
             onChange={(value) => {
               setProject(value);
-              setRunDetail(undefined);
-              setFilterFlow(undefined);
+              setFlows([]);setSchedules([]);setCounts({active:0,success:0});
             }}
           />
           {selectedProject && (
@@ -876,13 +415,13 @@ export function WorkflowsPage() {
             <Card size="small">
               <Statistic
                 title={en ? "Active executions" : "活跃执行"}
-                value={runs.filter((r) => !terminal(r.status)).length}
+                value={counts.active}
               />
             </Card>
             <Card size="small">
               <Statistic
                 title={en ? "Successful executions" : "成功执行"}
-                value={runs.filter((r) => r.status === "succeeded").length}
+                value={counts.success}
               />
             </Card>
           </div>
@@ -1207,7 +746,7 @@ export function WorkflowsPage() {
                 {
                   key: "runs",
                   label: en ? "Execution history" : "执行历史",
-                  children: histories,
+                  children: activeTab==="runs"&&projectsReady&&selectedProject&&<WorkflowHistory key={project} project={project} flows={flows} en={en} admin={admin} setSnapshot={setSnapshot}/>,
                 },
               ]}
             />
@@ -1837,72 +1376,6 @@ export function WorkflowsPage() {
           )}
         </Form>
       </Modal>
-      <Drawer
-        open={Boolean(runDetail)}
-        width="min(1250px, 96vw)"
-        title={runDetail?.name}
-        onClose={() => setRunDetail(undefined)}
-      >
-        {runDetail && (
-          <>
-            <Descriptions
-              column={3}
-              items={[
-                {
-                  key: "state",
-                  label: en ? "Status" : "状态",
-                  children: <Status value={runDetail.status} en={en} />,
-                },
-                {
-                  key: "version",
-                  label: en ? "Frozen version" : "冻结版本",
-                  children: `v${runDetail.version}`,
-                },
-                {
-                  key: "time",
-                  label: en ? "Logical time" : "基准时间",
-                  children: formatTimestamp(runDetail.scheduledAt),
-                },
-                {
-                  key: "start",
-                  label: en ? "Started" : "开始",
-                  children: formatTimestamp(runDetail.startedAt),
-                },
-                {
-                  key: "end",
-                  label: en ? "Finished" : "完成",
-                  children: formatTimestamp(runDetail.finishedAt),
-                },
-                {
-                  key: "user",
-                  label: en ? "Operator" : "操作人",
-                  children: runDetail.createdBy,
-                },
-              ]}
-            />
-            {runDetail.message && (
-              <Alert type="warning" message={runDetail.message} />
-            )}
-            <Card size="small" style={{ margin: "16px 0" }}>
-              <WorkflowGraph
-                nodes={runDetail.snapshot.nodes}
-                en={en}
-                onSelect={(id) => {
-                  const task = runDetail.tasks.find((t) => t.nodeId === id);
-                  if (task) setSnapshot(task.manifest);
-                }}
-              />
-            </Card>
-            <Table
-              rowKey="id"
-              dataSource={runDetail.tasks}
-              columns={taskColumns}
-              scroll={{ x: 1300 }}
-              pagination={false}
-            />
-          </>
-        )}
-      </Drawer>
     </>
   );
 }

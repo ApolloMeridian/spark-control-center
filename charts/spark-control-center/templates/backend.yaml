@@ -122,6 +122,8 @@ spec:
             {{- end }}
             - name: ALERT_EVALUATION_INTERVAL
               value: {{ .Values.alerts.evaluationInterval | quote }}
+            - name: CONSOLE_FEATURES
+              value: {{ .Values.runtimeConfig.features | toJson | quote }}
             - name: WORKFLOWS_ENABLED
               value: {{ .Values.workflows.enabled | quote }}
             - name: WORKFLOW_TIMEZONE

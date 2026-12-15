@@ -145,6 +145,7 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 | `AUTH_INITIAL_ADMIN_USERNAME` | 本地登录/会话；仅本地模式需要初始管理员 |
 | `AUTH_MODE` | 本地登录/会话；仅本地模式需要初始管理员 |
 | `AUTH_SESSION_TTL` | 本地登录/会话；仅本地模式需要初始管理员 |
+| `CONSOLE_FEATURES` | 运行配置；详见配置源码与 Helm values |
 | `DATABASE_HOST` | PostgreSQL 连接/连接池；凭证来自 Secret |
 | `DATABASE_MAX_OPEN_CONNECTIONS` | PostgreSQL 连接/连接池；凭证来自 Secret |
 | `DATABASE_NAME` | PostgreSQL 连接/连接池；凭证来自 Secret |

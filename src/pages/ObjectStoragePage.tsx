@@ -1,3 +1,5 @@
+import {useUnsaved} from '../unsaved';
+import {StorageAudit} from '../components/StorageAudit';
 import {
   CopyOutlined,
   DeleteOutlined,
@@ -60,7 +62,7 @@ import {
   type StorageConnection,
   type StorageInfo,
   type StorageObject,
-  type StorageOperation,
+
   type StorageSort,
   type StorageTarget,
 } from "../objectStorage";
@@ -122,7 +124,7 @@ export default function ObjectStoragePage() {
   const { session } = useAuth();
   const { locale } = useI18n();
   const en = locale === "en-US";
-  const { message } = App.useApp();
+  const {message,modal}=App.useApp();
   const service = storageService(session);
   const text = (zh: string, english: string) => (en ? english : zh);
   const [info, setInfo] = useState<StorageInfo>();
@@ -158,7 +160,10 @@ export default function ObjectStoragePage() {
     readOnly?: boolean;
     creating?: boolean;
   }>();
-  const [saving, setSaving] = useState(false);
+  const original=useRef('');
+ const dirty=!!preview&&preview.content!==original.current;
+ useUnsaved(dirty)
+ const [saving, setSaving] = useState(false);
   const [copy, setCopy] = useState<StorageObject>();
   const [copyKey, setCopyKey] = useState("");
   const [progress, setProgress] = useState<number>();
@@ -174,7 +179,7 @@ export default function ObjectStoragePage() {
   });
   const [grantOpen, setGrantOpen] = useState(false);
   const [grantForm] = Form.useForm();
-  const [operations, setOperations] = useState<StorageOperation[]>([]);
+
   const root = selected
     ? (JSON.parse(selected) as {
         connection: string;
@@ -411,7 +416,7 @@ export default function ObjectStoragePage() {
         origin === selectedRef.current &&
         revision === previewRevision.current
       )
-        setPreview(out);
+        {original.current=out.content;setPreview(out);}
     } catch (e) {
       void message.error(report(e));
     }
@@ -472,16 +477,9 @@ export default function ObjectStoragePage() {
       void message.error(report(e));
     }
   };
-  const loadOperations = async () => {
-    try {
-      setOperations(await service.operations());
-    } catch (e) {
-      void message.error(report(e));
-    }
-  };
   useEffect(() => {
     if (tab === "permissions") void loadPolicies();
-    if (tab === "audit") void loadOperations();
+
   }, [tab, session?.id]);
   const roots =
     info?.connections.flatMap((c) =>
@@ -646,7 +644,7 @@ export default function ObjectStoragePage() {
                       }
                       onClick={() => {
                         previewRevision.current++;
-                        setPreview({
+                        original.current='';setPreview({
                           creating: true,
                           content: "",
                           object: {
@@ -1079,68 +1077,7 @@ export default function ObjectStoragePage() {
                     label: text("存储操作记录", "Storage operations"),
                     children: (
                       <>
-                        <Typography.Paragraph type="secondary">
-                          {text(
-                            "记录上传、下载、新建、编辑、删除、复制和权限变更；不记录目录浏览或分片。",
-                            "Records uploads, downloads, creates, edits, deletes, copies and policy changes; not browsing or individual parts.",
-                          )}
-                        </Typography.Paragraph>
-                        <Button onClick={() => void loadOperations()}>
-                          {text("刷新", "Refresh")}
-                        </Button>
-                        <Table
-                          rowKey="id"
-                          size="small"
-                          dataSource={operations}
-                          scroll={{ x: 1040 }}
-                          columns={[
-                            {
-                              title: text("时间", "Time"),
-                              dataIndex: "created",
-                              width: 200,
-                              render: (v: string) => formatTimestamp(v),
-                            },
-                            {
-                              title: text("操作人", "User"),
-                              dataIndex: "user",
-                              width: 140,
-                            },
-                            {
-                              title: text("租户 ID", "Tenant ID"),
-                              dataIndex: "tenantId",
-                              width: 140,
-                              render: (v?: string) => v || "—",
-                            },
-                            {
-                              title: text("操作", "Action"),
-                              dataIndex: "action",
-                              width: 140,
-                            },
-                            {
-                              title: text("对象", "Object"),
-                              dataIndex: "key",
-                              ellipsis: true,
-                            },
-                            {
-                              title: text("结果", "Result"),
-                              dataIndex: "result",
-                              width: 120,
-                              render: (v: string) => (
-                                <Tag
-                                  color={
-                                    v === "succeeded"
-                                      ? "green"
-                                      : v === "pending"
-                                        ? "blue"
-                                        : "orange"
-                                  }
-                                >
-                                  {v}
-                                </Tag>
-                              ),
-                            },
-                          ]}
-                        />
+{tab==="audit"&&<StorageAudit/>}
                       </>
                     ),
                   },
@@ -1154,10 +1091,13 @@ export default function ObjectStoragePage() {
         width="min(1100px, 95vw)"
         destroyOnClose
         open={!!preview}
-        onClose={() => {
-          previewRevision.current++;
-          setPreview(undefined);
-        }}
+        closable={!saving} maskClosable={!saving} keyboard={!saving}
+ onClose={()=>{
+ if(saving)return;
+ const close=()=>{previewRevision.current++;setPreview(undefined)}
+ if(dirty)modal.confirm({title:text("放弃未保存的修改？","Discard unsaved changes?"),onOk:close})
+ else close()
+ }}
         extra={
           <Button
             type="primary"
@@ -1178,7 +1118,7 @@ export default function ObjectStoragePage() {
             onClick={() =>
               preview &&
               void mutate(async () => {
-                const out = preview.creating
+                const revision=previewRevision.current;const out = preview.creating
                   ? await service.create(
                       target(preview.object.key),
                       preview.content,
@@ -1191,7 +1131,10 @@ export default function ObjectStoragePage() {
                 setDraftFolders((items) =>
                   materializeDraftFolders(items, preview.object.key),
                 );
-                setPreview({ ...preview, object: out, creating: false });
+                if(revision===previewRevision.current){
+ original.current=preview.content;
+ setPreview(current=>current&&current.object.key===preview.object.key?{...current,object:out,creating:false}:current);
+ }
               })
             }
           >
