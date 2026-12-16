@@ -135,7 +135,7 @@ func (s *PostgresStore) Capacity(ctx context.Context, f domain.CapacityFilter) (
 	}
 	rows, err = s.pool.Query(ctx, `SELECT ns,uid,app,actor,image,workflow,role,count(*),count(used_cpu),min(pods),max(pods),
  avg(cpu),avg(mem),avg(used_cpu),avg(used_mem),max(used_cpu),max(used_mem),
- max(peak_cpu),max(peak_mem),max(cpu/pods),max(mem/pods)`+sampleFilter+` GROUP BY ns,uid,app,actor,image,workflow,role ORDER BY sum(cpu) DESC,ns,uid,role LIMIT 200`, args...)
+ max(peak_cpu),max(peak_mem),max(cpu/NULLIF(pods, 0)),max(mem/NULLIF(pods, 0))`+sampleFilter+` GROUP BY ns,uid,app,actor,image,workflow,role ORDER BY sum(cpu) DESC,ns,uid,role LIMIT 200`, args...)
 	if err != nil {
 		return d, err
 	}
@@ -161,7 +161,7 @@ func (s *PostgresStore) Capacity(ctx context.Context, f domain.CapacityFilter) (
  CASE WHEN count(cpu)=count(*) THEN avg(cpu) END,CASE WHEN count(mem)=count(*) THEN avg(mem) END,
  CASE WHEN count(cpu)=count(*) THEN min(free_cpu) END,CASE WHEN count(mem)=count(*) THEN min(free_mem) END,
  avg(req_cpu),avg(req_mem),avg(used_cpu),avg(used_mem),
- CASE WHEN bool_and(coalesce(cpu>0 AND mem>0,false)) THEN max(greatest(0,1-free_cpu/cpu,1-free_mem/mem)) END
+ CASE WHEN bool_and(coalesce(cpu>0 AND mem>0,false)) THEN max(greatest(0,1-free_cpu/NULLIF(cpu, 0),1-free_mem/NULLIF(mem, 0))) END
  FROM capacity_pools WHERE at>=$1 AND at<=$2 GROUP BY 1,2 ORDER BY 1,2`, f.From, f.To, d.BucketMinutes)
 	if err != nil {
 		return d, err
