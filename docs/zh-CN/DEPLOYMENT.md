@@ -1,5 +1,9 @@
 # 容器与 Helm 部署
 
+## 1.8.0 升级检查
+
+同步升级 Chart 和已启用的镜像，无需新增 Secret。SQL 网关启动时自动创建工作表和脚本版本表。专用 Kyuubi 需要启用独立 Spark 会话。操作限制与权限要求见 [SQL](SQL.md)、[工作流](WORKFLOWS.md) 和[对象存储](OBJECT-STORAGE.md)。
+
 ## 1.7.0 升级检查
 
 1. 备份 PostgreSQL 和当前 values，更新所有启用组件的镜像标签。使用 SQL 时按 [SQL 升级指南](SQL.md)同步更新 Guard JAR。
@@ -35,8 +39,8 @@ overview:
 
 ```bash
 export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.7.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.7.0 .
+docker build -t spark-control-center:1.8.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
 ```
 
 如已缓存 Nginx 基础镜像，可先生成前端产物再使用预构建 Dockerfile：
@@ -44,7 +48,7 @@ docker build -f backend/Dockerfile -t spark-control-center-backend:1.7.0 .
 ```bash
 npm ci
 npm run build
-docker build -f Dockerfile.prebuilt -t spark-control-center:1.7.0 .
+docker build -f Dockerfile.prebuilt -t spark-control-center:1.8.0 .
 ```
 
 前端监听 `8080`，以 UID 101 运行，支持只读根文件系统，并提供 `/healthz`。Helm 在运行时挂载 `/usr/share/nginx/html/config/config.js`，无需为不同环境重建镜像。
@@ -64,11 +68,11 @@ helm upgrade --install spark-console ./charts/spark-control-center \
 首次部署使用发行包生成配置，并填写环境参数。升级时跳过生成步骤，保留已有配置。
 
 ```bash
-helm show values ./spark-control-center-1.7.0.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.8.0.tgz > values-production.local.yaml
 ```
 
 ```bash
-helm upgrade --install spark-console ./spark-control-center-1.7.0.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.8.0.tgz \
   --namespace spark-console --create-namespace \
   -f values-production.local.yaml
 ```

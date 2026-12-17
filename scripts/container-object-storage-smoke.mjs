@@ -11,13 +11,21 @@ const version =
   process.env.QA_VERSION ||
   JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
     .version;
+execFileSync("docker", [
+  "run", "--rm", "-i", "--read-only", "--memory=256m", "--network=none",
+  "--entrypoint", "python", `spark-control-center-object-storage:${version}`, "-",
+], {
+  input: readFileSync(new URL("./preview-test.py", import.meta.url)),
+  stdio: ["pipe", "inherit", "inherit"],
+});
+
 const minioImage = ensureMinIOFixture();
 const prefix = `spark-storage-container-${randomBytes(4).toString("hex")}`;
 const password = randomBytes(24).toString("hex");
 const signing = randomBytes(32).toString("hex");
 const containers = [];
 const dockerAsync = promisify(execFile);
-let network;
+let network, socketVolume;
 let cookie = "";
 const docker = (...args) =>
   execFileSync("docker", args, {
@@ -224,6 +232,26 @@ try {
     requestsPerMinute: 600,
   };
   await writeFile(resolve(fixtureDir, "config.json"), JSON.stringify(config));
+  // The API container cannot execute Python. Only the credential-free
+  // decoder has the interpreter, as a regression test for spawn failures.
+  socketVolume = docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+    "--opt", "o=uid=65532,gid=65532,mode=0700,size=1m", prefix);
+  const shared = "type=volume,source=" + socketVolume + ",target=/run/scc-preview";
+  const decoder = run("--name", prefix + "-decoder", "--network=none", "--user=65532:65532",
+    "--cap-drop=ALL", "--read-only", "--security-opt=no-new-privileges", "--memory=256m",
+    "--mount", shared, "-e", "OPENBLAS_NUM_THREADS=1", "-e", "OMP_NUM_THREADS=1",
+    "-e", "ARROW_DEFAULT_MEMORY_POOL=system", "-e", "PREVIEW_DECODE_MIB=72",
+    "--entrypoint", "/usr/local/bin/python3", "spark-control-center-object-storage:" + version,
+    "-I", "-B", "/preview.py", "serve");
+  await wait(() => docker("logs", decoder).includes("preview decoder ready"));
+  execFileSync("docker", [
+    "run", "--rm", "-i", "--network=none", "--memory=256m", "--read-only",
+    "--mount", shared + ",readonly", "--entrypoint", "python",
+    "spark-control-center-object-storage:" + version, "-", "socket",
+  ], {
+    input: readFileSync(new URL("./preview-test.py", import.meta.url)),
+    stdio: ["pipe", "inherit", "inherit"],
+  });
   const storageArgs = [
     "--name",
     `${prefix}-plugin`,
@@ -231,6 +259,14 @@ try {
     network,
     "--network-alias",
     "qa-storage",
+    "--user", "65532:65532",
+    "--cap-drop=ALL",
+    "--read-only",
+    "--security-opt=no-new-privileges",
+    "--tmpfs", "/tmp:rw,size=256m",
+    "--tmpfs", "/usr/local/bin:ro,noexec,size=1m",
+    "--mount", shared + ",readonly",
+    "-e", "STORAGE_PREVIEW_MODE=socket",
     "--memory",
     "256m",
     "-p",
@@ -421,6 +457,48 @@ try {
     );
   }
   assert.equal(info.connections[0].roots[0].prefix, "team/a/");
+  const invalidKey = "team/a/invalid.parquet";
+  execFileSync("docker", ["exec", "-i", minio, "mc", "pipe", "qa/spark-artifacts/" + invalidKey], {input: "invalid"});
+  await assert.rejects(api("/object-storage/preview" + obj(invalidKey)), /preview_invalid_file/);
+  // A malformed object must not poison the resident decoder for the next user.
+  assert.equal(JSON.parse(docker("inspect", decoder))[0].RestartCount, 0);
+  // Both objects exceed pipe capacity and must reach the decoder intact.
+  for (const fmt of ["avro", "parquet"]) {
+    const file = execFileSync("docker", [
+      "run", "--rm", "--network=none", "--entrypoint", "python",
+      "spark-control-center-object-storage:" + version, "-c", `
+import io, random, sys
+rng = random.Random(42)
+buf = io.BytesIO()
+rows = [{"k": i, "v": rng.randbytes(340)} for i in range(7001)]
+if sys.argv[1] == "avro":
+    import fastavro
+    fastavro.writer(buf, {"type":"record","name":"demo","fields":[
+        {"name":"k","type":"long"}, {"name":"v","type":"bytes"}]}, rows)
+else:
+    import pyarrow as pa, pyarrow.parquet as pq
+    pq.write_table(pa.Table.from_pylist(rows), buf, compression="zstd")
+sys.stdout.buffer.write(buf.getvalue())
+`, fmt,
+    ], { maxBuffer: 4 << 20 });
+    assert(file.length > 2 << 20);
+    const key = "team/a/search." + fmt;
+    execFileSync("docker", ["exec", "-i", minio, "mc", "pipe", "qa/spark-artifacts/" + key], {input: file});
+    const scanUrl = "/object-storage/preview" + obj(key);
+    const sample = await api(scanUrl);
+    assert.equal(sample.rows.length, 50);
+    const find = {version: sample.version, keys: ["7000", "40404"], column: 0, exact: true};
+    const found = await api(scanUrl, "POST", JSON.stringify(find));
+    assert.equal(found.complete, true);
+    assert.deepEqual(found.counts, [1,0]);
+    assert.equal(found.scanned, 7001);
+    assert.deepEqual(found.rows.map(row => row[0]), ["7000"]);
+    assert.deepEqual(found.hits, [{row:7001, column:"k"}]);
+    await assert.rejects(api(scanUrl, "POST", JSON.stringify({...find, version:"stale"})), /409/);
+    await assert.rejects(api(scanUrl, "POST", JSON.stringify({...find, keys:[""]})), /400/);
+    await assert.rejects(api("/object-storage/preview" + obj("team/b/search." + fmt), "POST", JSON.stringify(find)), /403/);
+    console.log("PASS: full-file " + fmt + " search through backend and MinIO, version check and ACL");
+  }
   const first = await api(
     `/object-storage/uploads${obj("team/a/config.yaml")}`,
     "POST",
@@ -900,6 +978,7 @@ try {
 } finally {
   clearInterval(keepAlive);
   for (const id of [...containers].reverse()) remove(id);
+  if (socketVolume) docker("volume", "rm", socketVolume);
   if (network) docker("network", "rm", network);
   // Fixture credentials are ephemeral. Leave only non-sensitive result artifacts.
   const { rm } = await import("node:fs/promises");

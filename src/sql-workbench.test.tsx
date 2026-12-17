@@ -167,3 +167,58 @@ it("reconnects to the same query after a transient failure without resubmission"
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
   expect(sent).toBe(1);
 }, 15000);
+
+it("reuses the current worksheet key, rotates across tabs and shows engine timings", async () => {
+  const keys: string[] = [];
+  const revisions: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), location.origin);
+      if (url.pathname.endsWith("/catalog"))
+        return Response.json({ name: "polaris" });
+      if (url.pathname.endsWith("/queries") && init?.method === "POST") {
+        keys.push(JSON.parse(String(init.body)).worksheetId);
+        revisions.push(JSON.parse(String(init.body)).worksheetRevision);
+        return Response.json({ id: "q" + keys.length }, { status: 202 });
+      }
+      if (url.pathname.includes("/queries/"))
+        return Response.json({
+          id: url.pathname.split("/").at(-1),
+          state: "succeeded",
+          resultState: "none",
+          rowCount: 0,
+          pages: 0,
+          createdAt: "2026-01-01T00:00:00Z",
+          startedAt: "2026-01-01T00:00:01Z",
+          finishedAt: "2026-01-01T00:00:03Z",
+          durationMs: 2000,
+          timings: { engineMs: 123 },
+          cost: { seconds: 2, coreSeconds: 8, gibSeconds: 16, maxExecutors: 3 },
+        });
+      return Response.json([]);
+    }),
+  );
+  await act(async () => renderWorkspace());
+  const run = async (n: number) => {
+    await userEvent.click(screen.getByRole("button", { name: "Run query" }));
+    await waitFor(() => expect(keys.length).toBe(n));
+    expect(await screen.findByText("8.00 core·s")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Kyuubi execution 123 ms"),
+    ).toBeInTheDocument();
+  };
+  await run(1);
+  await run(2);
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(keys[1]).toBe(keys[0]);
+  fireEvent.click(
+    document.querySelector(".sql-worksheet-tabs .ant-tabs-nav-add")!,
+  );
+  fireEvent.change(await screen.findByRole("textbox", { name: "SQL" }), {
+    target: { value: "SELECT 2" },
+  });
+  await run(3);
+  expect(keys[2]).not.toBe(keys[0]);
+  expect(revisions).toEqual(["", "q1", ""]);
+}, 20000);

@@ -164,7 +164,7 @@ func (s *Service) generateBackfills(ctx context.Context, tx pgx.Tx) error {
 				_, e = readWorkflow(ctx, tx, owner, x.flow.ProjectID, x.flow.ID)
 				authorized = e == nil && visible(owner, x.flow)
 				for _, n := range x.flow.Nodes {
-					if s.namespace(owner, n.Namespace) != nil {
+					if s.namespace(owner, n.Namespace) != nil || (n.Kind == "sql" && (!s.cfg.SQLEnabled || !owner.Can("sqlQuery"))) {
 						authorized = false
 					}
 				}

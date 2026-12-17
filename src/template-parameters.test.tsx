@@ -5,6 +5,10 @@ import { TemplateParametersEditor } from "./components/TemplateParametersEditor"
 import { WorkflowEditor } from "./components/WorkflowEditor";
 import { newWorkflow } from "./workflows";
 
+vi.mock("./auth", () => ({
+  useAuth: () => ({ session: { permissions: { sqlQuery: false } } }),
+}));
+
 describe("workflow parameter definitions", () => {
   it("allows template default expressions without editing source constraints", async () => {
     const change = vi.fn();

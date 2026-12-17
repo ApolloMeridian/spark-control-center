@@ -184,28 +184,37 @@ export function WorkflowHistory({
     {
       title: "SparkApplication",
       width: 250,
-      render: (_: unknown, t: TaskRun) => (
-        <Button
-          type="link"
-          title={t.applicationName}
-          style={{ maxWidth: "100%" }}
-          onClick={() =>
-            navigate(
-              `/applications/${encodeURIComponent(t.namespace)}/${encodeURIComponent(t.applicationUid ? "uid:" + t.applicationUid : t.applicationName)}`,
-            )
-          }
-        >
-          <span
-            style={{
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
+      render: (_: unknown, t: TaskRun) =>
+        t.kind === "sql" ? (
+          <Button
+            type="link"
+            disabled={!t.queryId}
+            onClick={() => navigate("/sql", { state: { queryId: t.queryId } })}
           >
-            {t.applicationName}
-          </span>
-        </Button>
-      ),
+            SQL · {t.queryId?.slice(0, 8) ?? "—"}
+          </Button>
+        ) : (
+          <Button
+            type="link"
+            title={t.applicationName}
+            style={{ maxWidth: "100%" }}
+            onClick={() =>
+              navigate(
+                `/applications/${encodeURIComponent(t.namespace)}/${encodeURIComponent(t.applicationUid ? "uid:" + t.applicationUid : t.applicationName)}`,
+              )
+            }
+          >
+            <span
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {t.applicationName}
+            </span>
+          </Button>
+        ),
     },
     {
       title: en ? "Started" : "开始时间",

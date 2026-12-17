@@ -41,7 +41,7 @@ const queryFields = `id::text,state,tables,columns,rows,pages,truncated,message,
   operation_name,CASE WHEN cardinality(target_resources)>0 THEN target_resources
       WHEN write_table<>'' THEN array_prepend(write_table,tables) ELSE tables END,statement_count`
 
-const detailedQueryFields = queryFields + `,driver_log`
+const detailedQueryFields = queryFields + `,driver_log,phase_times`
 
 func scanQuery(row pgx.Row, detail bool) (query, []string, error) {
 	var q query
@@ -49,7 +49,7 @@ func scanQuery(row pgx.Row, detail bool) (query, []string, error) {
 	fields := []any{&q.ID, &q.State, &q.Tables, &q.Columns, &q.Rows, &q.Pages, &q.Truncated, &q.Message, &q.Operation, &q.Created, &q.Expires, &ids, &q.Catalog, &q.Write, &q.Plan, &q.Ordinal, &q.ResultState,
 		&q.ErrorClass, &q.ErrorSummary, &q.HasDriverLog, &q.Started, &q.Finished, &q.DurationMS, &q.ActorName, &q.OwnerID, &q.Preview, &q.StatementType, &q.OperationName, &q.TargetResources, &q.StatementCount}
 	if detail {
-		fields = append(fields, &q.DriverLog)
+		fields = append(fields, &q.DriverLog, &q.Times)
 	}
 	err := row.Scan(fields...)
 	q.Preview = limitText(redactDiagnostic(q.Preview), 512)
@@ -67,13 +67,20 @@ func scanQuery(row pgx.Row, detail bool) (query, []string, error) {
 func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	var input struct {
 		SQL               string   `json:"sql"`
+		ValidateOnly      bool     `json:"validateOnly"`
+		Sheet             string   `json:"worksheetId"`
+		ExpectedRevision  *string  `json:"worksheetRevision"`
 		RequestID         string   `json:"requestId"`
 		AcknowledgedRisks []string `json:"acknowledgedRisks"`
 	}
 	if !decode(w, r, &input) {
 		return
 	}
-	if len(input.SQL) > 32768 || strings.IndexByte(input.SQL, 0) >= 0 || !uuidPattern.MatchString(input.RequestID) || len(input.AcknowledgedRisks) > 20 {
+	if input.ExpectedRevision != nil && (input.Sheet == "" || (*input.ExpectedRevision != "" && !uuidPattern.MatchString(*input.ExpectedRevision))) {
+		reply(w, 400, nil, "invalid worksheet revision")
+		return
+	}
+	if (input.Sheet != "" && !uuidPattern.MatchString(input.Sheet)) || len(input.SQL) > 32768 || strings.IndexByte(input.SQL, 0) >= 0 || !uuidPattern.MatchString(input.RequestID) || len(input.AcknowledgedRisks) > 20 {
 		reply(w, 400, nil, "invalid SQL or request ID")
 		return
 	}
@@ -85,6 +92,13 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
 	defer cancel()
+	sheet, err := s.readSheet(ctx, x, input.Sheet)
+	// Don't silently execute an unqualified statement in a different namespace
+	// after idle eviction, a worker failure or an edit from a second browser tab.
+	if err != nil || input.ExpectedRevision != nil && !strings.EqualFold(*input.ExpectedRevision, sheet.Revision) {
+		reply(w, 409, map[string]string{"code": "SQL_WORKSHEET_CHANGED", "message": "Worksheet session expired or changed. Reset it and restore your namespace and temporary views."}, "")
+		return
+	}
 	hash := fingerprint(input.SQL)
 	plan := statementPlan{Kind: "script"}
 	ids := []string{}
@@ -92,7 +106,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	var risks []statementRisk
 	var resources []string
 	if len(statements) == 1 {
-		plan, err = s.planStatement(ctx, statements[0].text, planningContext{})
+		plan, err = s.planStatement(ctx, statements[0].text, sheet.scope())
 		if err != nil {
 			s.recordDenied(ctx, x, input.RequestID, hash, plan, failedDuring("planning", err))
 			replyPlanningFailure(w, input.SQL, statements[0], 1, err)
@@ -106,7 +120,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		}
 		risks = numberedRisks(plan.Risks, 1)
 	} else {
-		scope := planningContext{tempViews: map[string][]objectAccess{}}
+		scope := sheet.scope()
 		for i, part := range statements {
 			step, err := s.clients.parse(ctx, part.text, scope)
 			if err != nil {
@@ -132,6 +146,10 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		}
 		acknowledged = append(acknowledged, risk.token())
 	}
+	if input.ValidateOnly {
+		reply(w, 200, map[string]bool{"valid": true}, "")
+		return
+	}
 	names, write := plan.resources()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -143,11 +161,11 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 503, nil, "query queue unavailable")
 		return
 	}
-	var id, previous string
-	err = tx.QueryRow(ctx, `SELECT id::text,fingerprint FROM console_sql_queries
-		WHERE tenant=$1 AND user_id=$2 AND request_key=$3`, x.Tenant, x.ID, input.RequestID).Scan(&id, &previous)
+	var id, previous, previousSheet string
+	err = tx.QueryRow(ctx, `SELECT id::text,fingerprint,coalesce(worksheet_id::text,'') FROM console_sql_queries
+		WHERE tenant=$1 AND user_id=$2 AND request_key=$3`, x.Tenant, x.ID, input.RequestID).Scan(&id, &previous, &previousSheet)
 	if err == nil {
-		if previous != hash {
+		if previous != hash || !strings.EqualFold(previousSheet, input.Sheet) {
 			reply(w, 409, nil, "request ID already used")
 			return
 		}
@@ -157,6 +175,13 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 	if !errors.Is(err, pgx.ErrNoRows) {
 		reply(w, 503, nil, "query queue unavailable")
 		return
+	}
+	if input.Sheet != "" {
+		latest, e := s.checkSheet(ctx, tx, x, input.Sheet, true)
+		if e != nil || latest != sheet.Revision {
+			reply(w, 409, nil, "Worksheet busy or changed. Refresh before running again.")
+			return
+		}
 	}
 	var pending, ownerPending int
 	err = tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE tenant=$1 AND user_id=$2)
@@ -169,8 +194,8 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, x user) {
 		reply(w, 429, nil, "query queue is full")
 		return
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version,acknowledged_risks,statement_preview,statement_type,operation_name,target_resources)
-		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy, acknowledged, statementPreview(input.SQL), plan.historyType(), plan.historyOperation(), resources).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,tables,table_uuids,catalog,write_table,statement_plan,statement_count,policy_version,acknowledged_risks,statement_preview,statement_type,operation_name,target_resources,worksheet_id,worksheet_revision)
+		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,'')::uuid,NULLIF($20,'')::uuid) RETURNING id::text`, x.Tenant, x.ID, x.Name, input.SQL, hash, input.RequestID, names, ids, s.cfg.catalogID(), write, plan, len(statements), policy, acknowledged, statementPreview(input.SQL), plan.historyType(), plan.historyOperation(), resources, input.Sheet, sheet.Revision).Scan(&id)
 	if err == nil {
 		event := sqlAuditDetails{RequestFingerprint: hash, State: "queued", Plan: plan}
 		if len(statements) > 1 {
@@ -529,6 +554,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, x user) {
 			return
 		}
 	}
+	if q.OwnerID == x.ID && q.Started != nil && q.Finished != nil {
+		q.Cost = s.cost(r.Context(), x, q)
+	}
 	q.RefreshBranches = q.affectedBranches()
 	reply(w, 200, q, "")
 }
@@ -589,6 +617,7 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request, x user) {
 }
 
 type work struct {
+	sheet             worksheet
 	q                 query
 	x                 user
 	SQL               string
@@ -625,8 +654,8 @@ func (s *Server) claim(ctx context.Context) (work, error) {
 	  ORDER BY q.created_at LIMIT 1 FOR UPDATE SKIP LOCKED
 	) UPDATE console_sql_queries q SET state='running',started_at=now(),worker_deadline=now()+interval '20 seconds'
 	  FROM next WHERE q.id=next.id
-	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version,q.acknowledged_risks`, s.cfg.Workers, s.cfg.PerUser).Scan(
-		&job.q.ID, &job.x.Tenant, &job.x.ID, &job.x.Name, &job.SQL, &job.q.Tables, &job.UUIDs, &job.q.Catalog, &job.q.Write, &job.q.Plan, &job.Policy, &job.AcknowledgedRisks)
+	  RETURNING q.id::text,q.tenant,q.user_id,q.actor_name,q.statement,q.tables,q.table_uuids,q.catalog,q.write_table,q.statement_plan,q.policy_version,q.acknowledged_risks,coalesce(q.worksheet_id::text,''),coalesce(q.worksheet_revision::text,'')`, s.cfg.Workers, s.cfg.PerUser).Scan(
+		&job.q.ID, &job.x.Tenant, &job.x.ID, &job.x.Name, &job.SQL, &job.q.Tables, &job.UUIDs, &job.q.Catalog, &job.q.Write, &job.q.Plan, &job.Policy, &job.AcknowledgedRisks, &job.sheet.ID, &job.sheet.Revision)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return work{}, err
 	}
@@ -734,12 +763,12 @@ func (s *Server) finishInTx(ctx context.Context, tx pgx.Tx, job work, q query, f
 		message=CASE WHEN cancel_requested THEN 'SQL run cancelled' ELSE $7 END,
 		finished_at=now(),duration_ms=COALESCE((extract(epoch FROM now()-started_at)*1000)::bigint,0),
 		error_class=CASE WHEN cancel_requested THEN '' ELSE $9 END,
-		error_summary=CASE WHEN cancel_requested THEN 'SQL run cancelled' ELSE $10 END,driver_log=$11,
+		error_summary=CASE WHEN cancel_requested THEN 'SQL run cancelled' ELSE $10 END,driver_log=$11,phase_times=$12,
 		expires_at=CASE WHEN NOT cancel_requested AND $2='succeeded' AND $3::jsonb<>'null'::jsonb THEN now()+make_interval(secs=>$8) END,
 		cleanup_after=CASE WHEN cancel_requested OR $2<>'succeeded' THEN now()+interval '30 seconds'
 			WHEN $5>0 THEN now()+make_interval(secs=>$8) END WHERE id=$1 AND state='running' AND worker_deadline>now()
 		RETURNING state,duration_ms,fingerprint,statement_count`,
-		job.q.ID, state, encoded, q.Rows, q.Pages, q.Truncated, message, s.cfg.Retention.Seconds(), q.ErrorClass, q.ErrorSummary, q.DriverLog).Scan(&state, &durationMS, &requestFingerprint, &total)
+		job.q.ID, state, encoded, q.Rows, q.Pages, q.Truncated, message, s.cfg.Retention.Seconds(), q.ErrorClass, q.ErrorSummary, q.DriverLog, q.Times).Scan(&state, &durationMS, &requestFingerprint, &total)
 	if err != nil {
 		return err
 	}

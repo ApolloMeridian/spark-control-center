@@ -17,7 +17,7 @@
   {{- end }}
   {{- $connections = append $connections $item }}
 {{- end }}
-{{- $config := dict "connections" $connections "bootstrapGrants" $settings.bootstrapGrants "textMaxBytes" $settings.limits.textMaxBytes "maxUploadBytes" $settings.limits.maxUploadBytes "maxDownloadBytes" $settings.limits.maxDownloadBytes "partSizeBytes" $settings.limits.partSizeBytes "maxConcurrentTransfers" $settings.limits.maxConcurrentTransfers "requestsPerMinute" $settings.limits.requestsPerMinute "transferTimeoutSeconds" $settings.limits.transferTimeoutSeconds "retentionDays" $settings.audit.retentionDays }}
+{{- $config := dict "connections" $connections "bootstrapGrants" $settings.bootstrapGrants "textMaxBytes" $settings.limits.textMaxBytes "previewDecodeMemoryMiB" (default 72 $settings.limits.previewDecodeMemoryMiB) "maxUploadBytes" $settings.limits.maxUploadBytes "maxDownloadBytes" $settings.limits.maxDownloadBytes "partSizeBytes" $settings.limits.partSizeBytes "maxConcurrentTransfers" $settings.limits.maxConcurrentTransfers "requestsPerMinute" $settings.limits.requestsPerMinute "transferTimeoutSeconds" $settings.limits.transferTimeoutSeconds "retentionDays" $settings.audit.retentionDays }}
 {{- with (include "spark-control-center.sqlResultLocation" . | fromJson) }}
   {{- $_ := set $config "sqlResults" . }}
 {{- end }}
@@ -101,6 +101,7 @@ spec:
           ports:
             - { name: http, containerPort: 8082 }
           env:
+            - { name: STORAGE_PREVIEW_MODE, value: socket }
             - { name: HTTP_ADDR, value: ":8082" }
             - { name: STORAGE_CONFIG_FILE, value: /etc/storage/config/config.json }
             - { name: GOMEMLIMIT, value: "180MiB" }
@@ -140,6 +141,7 @@ spec:
           resources:
             {{- toYaml $settings.resources | nindent 12 }}
           volumeMounts:
+            - { name: preview-socket, mountPath: /run/scc-preview, readOnly: true }
             - { name: transfer-tmp, mountPath: /tmp }
             - { name: config, mountPath: /etc/storage/config, readOnly: true }
             {{- range $c := $settings.connections }}
@@ -153,7 +155,34 @@ spec:
             - { name: "token-{{ $c.id }}", mountPath: "/var/run/secrets/storage-wif/{{ $c.id }}", readOnly: true }
             {{- end }}
             {{- end }}
+        # Same image, no credentials, no TCP listener, no per-file subprocess.
+        - name: preview-decoder
+          image: "{{ $settings.image.repository }}:{{ $settings.image.tag }}"
+          imagePullPolicy: {{ $settings.image.pullPolicy }}
+          command: ["/usr/local/bin/python3", "-I", "-B", "/preview.py", "serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            readOnlyRootFilesystem: true
+            runAsUser: 65532
+          env:
+            - { name: OPENBLAS_NUM_THREADS, value: "1" }
+            - { name: OMP_NUM_THREADS, value: "1" }
+            - { name: ARROW_DEFAULT_MEMORY_POOL, value: system }
+            - { name: PREVIEW_DECODE_MIB, value: {{ default 72 $settings.limits.previewDecodeMemoryMiB | quote }} }
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: "1", memory: "{{ add 184 (default 72 $settings.limits.previewDecodeMemoryMiB) }}Mi" }
+          startupProbe:
+            exec:
+              command: ["/usr/bin/test", "-S", "/run/scc-preview/decoder.sock"]
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - { name: preview-socket, mountPath: /run/scc-preview }
       volumes:
+        - name: preview-socket
+          emptyDir: { sizeLimit: 1Mi }
         - name: transfer-tmp
           emptyDir: { sizeLimit: 256Mi }
         - name: config

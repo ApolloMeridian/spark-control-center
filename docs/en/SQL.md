@@ -2,6 +2,18 @@
 
 Spark Control Center uses an authenticated Kyuubi REST service, Spark 3.5 with the Driver Guard extension, and a Polaris 1.6 catalog. Use the dedicated service endpoint for the console and keep existing JDBC clients on their own Kyuubi instance.
 
+## Worksheets and execution diagnostics in 1.8.0
+
+Each browser worksheet uses its own Kyuubi session. Set `kyuubi.engine.single.spark.session=false` and keep the Kyuubi session idle timeout above five minutes. A session can retain `USE`, temporary views and allowed settings across submissions. A worksheet runs one submission at a time. Existing concurrency limits still apply. Closing or resetting an idle worksheet releases its session. Idle sessions expire after five minutes. A failed execution can invalidate session state. The workspace sends the last accepted query ID as `worksheetRevision`, or an empty string after reset and on the first run. If the session expires or another window changes it, reset the session and restore the namespace and temporary views before continuing. The REST API accepts an optional `worksheetId` UUID. Omitting it preserves the original one-session-per-request behavior.
+
+After execution, inspect queue delay, session startup or reuse, Kyuubi wait time and result storage time. A script shares one session and reports engine and result times per statement. The resource panel multiplies each sampled engine request by its overlap with the execution interval. Check the sample coverage in seconds. Overlapping statements share the same resources. Do not add their estimates for billing. Set `overview.capacity.sqlEngineNamespace` and enable full pool sampling to collect data. A short query may finish before its first sample.
+
+Filter and sort the current page, show selected columns, copy selected rows as TSV or open a cell. Loading all stored pages is optional and stops at 100 pages, 10,000 rows or 16 MiB. Sorting and filtering use saved pages without resubmitting SQL. CSV downloads still cover the original stored result.
+
+In **Snapshots and references**, pick a baseline and compare row counts, file counts and bytes. IDs retain their original precision. Generate SQL for time travel, tag or branch creation, cherry-pick and rollback. Review and execute the SQL in the editor. Normal grant checks and risk prompts apply.
+
+In **Scripts**, save the current worksheet as a new version of an existing script. Restore moves its current pointer. Deleting a historical version removes the stored copy. The active version cannot be deleted individually. New versions always use the next sequence number. Existing scripts become v1 on upgrade. Each user owns a private library per tenant.
+
 ## Configure Spark Control Center
 
 Enable `objectStorage` and `sql`. Set `sql.results.connection`, `bucket`, and `prefix` to an existing object-storage connection, bucket, and directory. The chart validates the bucket association and requires S3 conditional writes. The storage service retains its S3 credentials or GCS Workload Identity.
@@ -25,25 +37,25 @@ Each day is 24 hours. Expired SQL links stop serving pages and CSV immediately. 
 
 The release includes an Apache Kyuubi 1.11.1 chart with the container `args` template fixed. Use [the dedicated values example](../../charts/kyuubi/examples/values-spark-console.yaml), change its image, catalog and bucket endpoints, and create its referenced Secrets in `kyuubi-scc`. The chart creates the `kyuubi` service account and namespaced RBAC when enabled. Restrict Kyuubi REST ingress to the console gateway. Keep the engine namespace outside generic SparkApplication submission scope.
 
-Use the release asset `spark-console-sql-guard-1.7.0.jar` directly. If only the SQL image is available, extract the same file with these commands.
+Use the release asset `spark-console-sql-guard-1.8.0.jar` directly. If only the SQL image is available, extract the same file with these commands.
 
 ```bash
-guard_container=$(docker create spark-control-center-sql:1.7.0)
-docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.7.0.jar
+guard_container=$(docker create spark-control-center-sql:1.8.0)
+docker cp "${guard_container}:/app/sql-guard.jar" ./spark-console-sql-guard-1.8.0.jar
 docker rm "${guard_container}"
 ```
 
 Upload the JAR to a location the Driver can read.
 
 ```bash
-mc cp ./spark-console-sql-guard-1.7.0.jar \
+mc cp ./spark-console-sql-guard-1.8.0.jar \
   minio/example-bucket/spark-console-sql/artifacts/
 ```
 
 Bake the same JAR into `/opt/kyuubi/jars/` in your Kyuubi image for `ConsoleKyuubiAuth`. Set `spark.jars` to the uploaded JAR's S3A URI. The Driver must have access to the JAR, the scoped Polaris Secret, and the engine signing Secret. Use the corresponding Hadoop GCS connector and workload identity for GCS staging.
 
 ```bash
-helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.7.0.tgz \
+helm upgrade --install kyuubi-scc ./kyuubi-0.1.0-scc.1.8.0.tgz \
   --namespace kyuubi-scc --create-namespace \
   -f kyuubi-values.yaml
 ```
@@ -77,7 +89,7 @@ Transient status failures retry after 2, 5 and 10 seconds. Manual reconnect uses
 - Orphan previews are available with the `previewOrphanFiles` grant. Physical deletion requires `sql.policy.enableOrphanFiles`, the `deleteOrphanFiles` grant, and confirmation.
 - Before queuing a script, the gateway checks the syntax and allowed operations of each statement. During execution it rechecks table identity and permissions. A failure stops subsequent statements and preserves committed changes.
 - The catalog form and sidebar generate DDL and maintenance SQL in the editor. History supports keyword, state, operation type, and time filters. SQL managers can review their tenant's history. Result data remains subject to the submitting user's current grants.
-- Worksheets retain drafts in the browser by user and tenant. Generated SQL opens in a new worksheet. Saved SQL scripts use PostgreSQL. Each run opens its own Kyuubi session. Submit dependent `USE`, `SET` and temporary-view statements together.
+
 - Expand **Spark operation log** on a running statement to start fetching its redacted Kyuubi log. A failed run also captures a bounded excerpt automatically. Excerpts preserve recent lines and error context within a 32 KiB budget.
 
 ## Iceberg maintenance SQL and permissions
@@ -119,7 +131,7 @@ Audit records include the Iceberg operation, requested references or snapshots, 
 
 Submission errors distinguish syntax (400), platform capability (422), authorization (403), required risk confirmation (409) and parser failure or unavailability (503). The editor marks syntax errors using the reported line and column when available. The API accepts the listed risks through `acknowledgedRisks`, using `statement:kind:resource` values. Confirmed risks are recorded in the SQL audit. These responses omit SQL text and upstream stack traces.
 
-Within a script, `SET` supports shuffle, AQE, time zone, ANSI, Iceberg write settings, and WAP. Byte-valued settings accept Spark suffixes such as `128m` and `64MB` within their configured bounds. You can restate dynamic partition overwrite. WAP branch writes require `branchWrite`. Settings use exact key names and apply to the current run's session.
+Within a script, `SET` supports shuffle, AQE, time zone, ANSI, Iceberg write settings, and WAP. Byte-valued settings accept Spark suffixes such as `128m` and `64MB` within their configured bounds. You can restate dynamic partition overwrite. WAP branch writes require `branchWrite`. Settings use exact key names and apply to the worksheet session until reset or expiry.
 
 Open a table in the metadata sidebar to view its format, current snapshot and available record count. **Show snapshots** loads 50 snapshots per page in reverse chronological order. The metadata API also exposes schema, partition and sort evolution. All three endpoints require `metadataRead` and check table identity. `sql.limits.metadataBytes` limits the Polaris response to 32 MiB by default. API responses are capped at 512 KiB. Credential-related property values are redacted.
 

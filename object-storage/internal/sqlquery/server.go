@@ -69,7 +69,15 @@ type column struct {
 	Name string `json:"columnName"`
 	Type string `json:"dataType"`
 }
+type phaseTimes struct {
+	Session int64 `json:"sessionMs"`
+	Reused  bool  `json:"reused"`
+	Engine  int64 `json:"engineMs"`
+	Result  int64 `json:"resultMs"`
+}
 type query struct {
+	Times           phaseTimes        `json:"timings"`
+	Cost            *queryCost        `json:"cost,omitempty"`
 	ID              string            `json:"id"`
 	State           string            `json:"state"`
 	Tables          []string          `json:"tables"`
@@ -228,6 +236,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/grants", s.auth(s.grants))
 	mux.HandleFunc("PUT /v1/grants", s.auth(s.grant))
 	mux.HandleFunc("DELETE /v1/grants", s.auth(s.revoke))
+	mux.HandleFunc("DELETE /v1/worksheets/{id}", s.auth(s.resetSheet))
+	mux.HandleFunc("GET /v1/scripts/{id}/versions", s.auth(s.scriptVersions))
+	mux.HandleFunc("POST /v1/scripts/{id}/versions/{version}", s.auth(s.changeVersion))
+	mux.HandleFunc("DELETE /v1/scripts/{id}/versions/{version}", s.auth(s.changeVersion))
 	mux.HandleFunc("GET /v1/scripts", s.auth(s.listSavedScripts))
 	mux.HandleFunc("PUT /v1/scripts/{id}", s.auth(s.saveScript))
 	mux.HandleFunc("DELETE /v1/scripts/{id}", s.auth(s.deleteScript))

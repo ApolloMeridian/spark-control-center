@@ -17,6 +17,7 @@ export interface Project {
   createdAt: string;
 }
 export interface WorkflowNode {
+  kind?:"spark"|"sql";
   id: string;
   name: string;
   namespace: string;
@@ -56,6 +57,7 @@ export interface WorkflowVersion {
   createdAt: string;
 }
 export interface TaskRun {
+  kind?:"spark"|"sql"; queryId?:string;
  applicationUid?:string;
   id: string;
   runId: string;

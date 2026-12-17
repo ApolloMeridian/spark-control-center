@@ -1,4 +1,4 @@
-import { App, Button, Card, Drawer, Dropdown, Empty, Input, Space, Spin, Tabs, Typography } from "antd";
+import { Select, Tag, App, Button, Card, Drawer, Dropdown, Empty, Input, Space, Spin, Tabs, Typography } from "antd";
 import {
   DatabaseOutlined, FolderOutlined, RightOutlined, TableOutlined, EyeOutlined,
 } from "@ant-design/icons";
@@ -41,6 +41,8 @@ type TableEvolution = {
 };
 type Snapshot = {
   "snapshot-id": string;
+  "parent-snapshot-id"?: string;
+  "schema-id"?: number;
   "timestamp-ms": number;
   operation?: string;
   summary: Record<string, string>;
@@ -52,6 +54,22 @@ function TableSnapshots({ name, en, onInsert }: { name: string; en: boolean; onI
   const [page, setPage] = useState(1);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<SnapshotPage>();
+  const [base, compare] = useState<Snapshot>();
+  const [refName, setRefName] = useState("");
+  const [kind, setKind] = useState("TAG");
+  const validRef =
+    /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(refName) &&
+    refName.toLowerCase() !== "main";
+  const metrics = [
+    ["total-records", "Rows", "行数"],
+    ["total-data-files", "Files", "文件"],
+    ["total-files-size", "Bytes", "字节"],
+  ];
+  useEffect(() => {
+    compare(undefined);
+    setPage(1);
+    setRefName("");
+  }, [name]);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -66,21 +84,168 @@ function TableSnapshots({ name, en, onInsert }: { name: string; en: boolean; onI
   if (failed) return <Button size="small" onClick={() => retry(attempt + 1)}>{en ? "Retry snapshots" : "重试加载快照"}</Button>;
   if (!data) return <Spin size="small" />;
   if (!data.snapshots.length && page === 1) return <Typography.Text type="secondary">{en ? "No snapshots" : "暂无快照"}</Typography.Text>;
-  return <Space direction="vertical" className="sql-full-width" size="small">
-    {data.snapshots.map((item) => <div key={item["snapshot-id"]} className="sql-snapshot">
-      <Typography.Text code copyable>{item["snapshot-id"]}</Typography.Text>
-      <Typography.Text type="secondary">{formatTimestamp(new Date(item["timestamp-ms"]))} {item.operation}</Typography.Text>
-      {item.refs?.length ? <Typography.Text ellipsis={{ tooltip: item.refs.join(", ") }}>{item.refs.join(", ")}</Typography.Text> : null}
-      <Space wrap>
-        <Button size="small" onClick={() => onInsert(`SELECT * FROM ${quoteRelation(name)} VERSION AS OF ${item["snapshot-id"]} LIMIT 100;`)}>VERSION AS OF</Button>
-        <Button size="small" onClick={() => onInsert(maintenanceCall(name, "rollback_to_snapshot", `, ${item["snapshot-id"]}`))}>{en ? "Generate rollback SQL" : "生成回滚 SQL"}</Button>
+  return (
+    <Space direction="vertical" className="sql-full-width" size="small">
+      <Space.Compact style={{ width: "100%" }}>
+        <Select
+          value={kind}
+          onChange={setKind}
+          options={["TAG", "BRANCH"].map((value) => ({ value, label: value }))}
+        />
+        <Input
+          value={refName}
+          maxLength={64}
+          onChange={(e) => setRefName(e.target.value)}
+          placeholder={en ? "New reference name" : "新引用名称"}
+        />
+      </Space.Compact>
+      {base && (
+        <Tag closable onClose={() => compare(undefined)} color="blue">
+          {en ? "Baseline" : "对比基准"} {base["snapshot-id"]}
+        </Tag>
+      )}
+      {data.snapshots.map((item) => (
+        <div
+          key={item["snapshot-id"]}
+          className="sql-snapshot"
+          style={{
+            borderLeft: "3px solid " + (base === item ? "#1677ff" : "#b8c8dc"),
+            paddingLeft: 10,
+          }}
+        >
+          <Space wrap>
+            <Tag color={item.operation === "delete" ? "red" : "geekblue"}>
+              {item.operation || "snapshot"}
+            </Tag>
+            {item["schema-id"] != null && (
+              <span>Schema {item["schema-id"]}</span>
+            )}
+          </Space>
+          <Typography.Text code copyable>
+            {item["snapshot-id"]}
+          </Typography.Text>
+          <Typography.Text type="secondary">
+            {formatTimestamp(new Date(item["timestamp-ms"]))}
+          </Typography.Text>
+          {item["parent-snapshot-id"] && (
+            <Typography.Text type="secondary">
+              {en ? "Parent" : "父快照"} · {item["parent-snapshot-id"]}
+            </Typography.Text>
+          )}
+          <Space wrap>
+            {metrics.map(([k, label, zh]) => {
+              const value = item.summary?.[k],
+                prev = base?.summary?.[k];
+              if (!value) return null;
+              const diff =
+                base &&
+                base["snapshot-id"] !== item["snapshot-id"] &&
+                prev &&
+                /^\d+$/.test(value) &&
+                /^\d+$/.test(prev)
+                  ? BigInt(value) - BigInt(prev)
+                  : undefined;
+              return (
+                <span key={k}>
+                  {en ? label : zh} <b>{value}</b>{" "}
+                  {diff !== undefined && (
+                    <Tag color={diff < 0 ? "orange" : "green"}>
+                      {diff > 0 ? "+" : ""}
+                      {String(diff)}
+                    </Tag>
+                  )}
+                </span>
+              );
+            })}
+          </Space>
+          {item.refs?.length ? (
+            <Typography.Text ellipsis={{ tooltip: item.refs.join(", ") }}>
+              {item.refs.join(", ")}
+            </Typography.Text>
+          ) : null}
+          <Space wrap>
+            <Button size="small" onClick={() => compare(item)}>
+              {en ? "Compare from" : "设为对比基准"}
+            </Button>
+            <Button
+              size="small"
+              disabled={!validRef}
+              onClick={() =>
+                onInsert(
+                  "ALTER TABLE " +
+                    quoteRelation(name) +
+                    " CREATE " +
+                    kind +
+                    " " +
+                    quote(refName) +
+                    " AS OF VERSION " +
+                    item["snapshot-id"] +
+                    ";",
+                )
+              }
+            >
+              {en ? "Create " : "生成 "}
+              {kind}
+            </Button>
+            <Button
+              size="small"
+              onClick={() =>
+                onInsert(
+                  maintenanceCall(
+                    name,
+                    "cherrypick_snapshot",
+                    ", " + item["snapshot-id"],
+                  ),
+                )
+              }
+            >
+              {en ? "Cherry-pick SQL" : "生成拣选 SQL"}
+            </Button>
+            <Button
+              size="small"
+              onClick={() =>
+                onInsert(
+                  `SELECT * FROM ${quoteRelation(name)} VERSION AS OF ${item["snapshot-id"]} LIMIT 100;`,
+                )
+              }
+            >
+              VERSION AS OF
+            </Button>
+            <Button
+              size="small"
+              onClick={() =>
+                onInsert(
+                  maintenanceCall(
+                    name,
+                    "rollback_to_snapshot",
+                    `, ${item["snapshot-id"]}`,
+                  ),
+                )
+              }
+            >
+              {en ? "Generate rollback SQL" : "生成回滚 SQL"}
+            </Button>
+          </Space>
+        </div>
+      ))}
+      <Space>
+        <Button
+          size="small"
+          disabled={page === 1}
+          onClick={() => setPage(page - 1)}
+        >
+          {en ? "Previous" : "上一页"}
+        </Button>
+        <Button
+          size="small"
+          disabled={!data.hasNext}
+          onClick={() => setPage(page + 1)}
+        >
+          {en ? "Next" : "下一页"}
+        </Button>
       </Space>
-    </div>)}
-    <Space>
-      <Button size="small" disabled={page === 1} onClick={() => setPage(page - 1)}>{en ? "Previous" : "上一页"}</Button>
-      <Button size="small" disabled={!data.hasNext} onClick={() => setPage(page + 1)}>{en ? "Next" : "下一页"}</Button>
     </Space>
-  </Space>;
+  );
 }
 
 function TableMetadata({ data, name, en, onInsert }: { data: Metadata; name: string; en: boolean; onInsert: (text: string) => void }) {

@@ -183,7 +183,7 @@ func (s *Service) fireSchedules(ctx context.Context, tx pgx.Tx, now time.Time) e
 		var flow domain.Workflow
 		if authorized {
 			flow, e = readWorkflow(ctx, tx, owner, x.ProjectID, x.WorkflowID)
-			authorized = e == nil
+			authorized = e == nil && (!hasSQL(flow) || (s.cfg.SQLEnabled && owner.Can("sqlQuery") && x.SQLVersion == flow.Version))
 			for _, n := range flow.Nodes {
 				if s.namespace(owner, n.Namespace) != nil {
 					authorized = false
@@ -192,7 +192,7 @@ func (s *Service) fireSchedules(ctx context.Context, tx pgx.Tx, now time.Time) e
 		}
 		if !authorized {
 			x.Enabled = false
-			if e = auditTx(ctx, tx, "scheduler", "SCHEDULE_BLOCKED", x.ID, "owner permissions, tenant or account changed"); e != nil {
+			if e = auditTx(ctx, tx, "scheduler", "SCHEDULE_BLOCKED", x.ID, "owner permissions, tenant, account or SQL workflow version changed"); e != nil {
 				return e
 			}
 		} else if flow.Enabled {
@@ -298,7 +298,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 		failRun(run, "owner is missing, disabled, demoted or moved to another tenant", now)
 	} else {
 		for _, n := range run.Snapshot.Nodes {
-			if s.namespace(owner, n.Namespace) != nil {
+			if s.namespace(owner, n.Namespace) != nil || (n.Kind == "sql" && (!owner.Can("sqlQuery") || !s.cfg.SQLEnabled)) {
 				failRun(run, "owner namespace permission revoked", now)
 			}
 		}
@@ -380,7 +380,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 					continue
 				}
 			} else {
-				if !ownedTask(app, *task) {
+				if task.Kind != "sql" && !ownedTask(app, *task) {
 					task.Status = "failed"
 					task.Message = "SparkApplication name collision; foreign resource was not modified"
 					task.FinishedAt = stamp(now)
@@ -388,7 +388,9 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 					*available++
 					continue
 				}
-				task.ApplicationUID = app.ID
+				if task.Kind != "sql" {
+					task.ApplicationUID = app.ID
+				}
 				switch app.State {
 				case "COMPLETED":
 					task.Status = "succeeded"
@@ -401,6 +403,9 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 						task.Status = "cancelled"
 					}
 					task.Message = "SparkApplication state=" + app.State
+					if task.Kind == "sql" {
+						task.Message = "SQL query " + task.QueryID + " failed or was cancelled"
+					}
 					task.FinishedAt = stamp(now)
 					active--
 					*available++
@@ -419,7 +424,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 						if err = enqueueEffect(ctx, tx, *run, *task, "kill"); err != nil {
 							return err
 						}
-						task.Message = "termination queued; waiting for Kubernetes terminal state"
+						task.Message = "termination queued; waiting for terminal state"
 					}
 				}
 			}
@@ -442,6 +447,7 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, run *domain.WorkflowRu
 				return err
 			}
 			task.Manifest = manifest
+			task.QueryID = ""
 			task.ApplicationUID = ""
 			task.ApplicationName = name
 		}

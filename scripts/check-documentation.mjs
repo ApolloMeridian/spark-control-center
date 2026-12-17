@@ -64,6 +64,7 @@ const tables = [
       "backend/internal/store/auth_budget.go",
       "object-storage/internal/storage/store.go",
       "object-storage/internal/storage/limits.go",
+      "object-storage/internal/sqlquery/lifecycle.go",
       "object-storage/internal/sqlquery/server.go",
       "object-storage/internal/sqlquery/permissions.go",
     ].flatMap((p) =>

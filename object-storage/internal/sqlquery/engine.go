@@ -67,6 +67,14 @@ func (s *Server) run(ctx context.Context, job work) {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	go s.keepLease(ctx, job, stop)
+	if job.sheet.ID != "" {
+		sh, err := s.readSheet(ctx, job.x, job.sheet.ID)
+		if err != nil || sh.Revision != job.sheet.Revision {
+			s.finish(job, job.q, errors.New("Worksheet expired or changed. Reset the session."))
+			return
+		}
+		job.sheet = sh
+	}
 	if job.q.statementPlan().Kind == "script" {
 		finished, err := s.executeScript(ctx, job)
 		if !finished {
@@ -92,7 +100,7 @@ func executionError(ctx context.Context, err error) error {
 }
 
 func (s *Server) execute(ctx context.Context, job work) (query, error) {
-	parsed, err := s.planStatement(ctx, job.SQL, planningContext{})
+	parsed, err := s.planStatement(ctx, job.SQL, job.sheet.scope())
 	if err != nil {
 		return job.q, failedDuring("planning", err)
 	}
@@ -110,21 +118,42 @@ func (s *Server) execute(ctx context.Context, job work) (query, error) {
 	if err != nil {
 		return job.q, err
 	}
-	p, session, closeSession, err := s.openEngineSession(ctx, job)
+	p, session, closeSession, err := s.openEngineSession(ctx, &job)
 	if err != nil {
 		return job.q, err
 	}
 	defer closeSession()
-	return s.executeStatement(ctx, job, p, session, job.q.ID, bindings)
+	q, err := s.executeStatement(ctx, job, p, session, job.q.ID, bindings)
+	if err == nil {
+		err = job.sheet.apply(ctx, s, job, parsed)
+	}
+	return q, err
 }
 
-func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, string, func(), error) {
+func (s *Server) openEngineSession(ctx context.Context, job *work) (Profile, string, func(), error) {
+	started := time.Now()
+	job.q.Times.Reused = job.sheet.Handle != ""
+	defer func() { job.q.Times.Session = time.Since(started).Milliseconds() }()
 	p := engineProfile(job.x)
 	if _, err := s.actualUser(ctx, job.x.actor); err != nil {
 		return p, "", nil, errors.New("SQL access was revoked")
 	}
 	if err := s.engineAuthReady(); err != nil {
 		return p, "", nil, err
+	}
+	if job.sheet.Handle != "" {
+		path := "/sessions/" + job.sheet.Handle
+		if err := s.verifyDriver(ctx, p, path, job.sheet.Binding); err != nil {
+			return p, "", nil, errors.New("Worksheet session unavailable. Reset the session and retry.")
+		}
+		// Fence a lost worker. A stale parser snapshot must never be paired with
+		// a session on which the previous statement may already have executed.
+		tag, err := s.db.Exec(ctx, `UPDATE console_sql_worksheets SET expires_at='-infinity'
+          WHERE tenant=$1 AND user_id=$2 AND sheet=$3 AND revision=$4 AND expires_at>now()`, job.x.Tenant, job.x.ID, job.sheet.ID, job.sheet.Revision)
+		if err != nil || tag.RowsAffected() != 1 {
+			return p, "", nil, errors.New("Worksheet session changed. Reset and retry.")
+		}
+		return p, path, job.sheet.release(s, p), nil
 	}
 	var session handle
 	status, err := s.clients.engine(ctx, p, http.MethodPost, "/sessions", map[string]any{"configs": map[string]string{
@@ -149,6 +178,10 @@ func (s *Server) openEngineSession(ctx context.Context, job work) (Profile, stri
 		closeSession()
 		return p, "", nil, err
 	}
+	if job.sheet.ID != "" {
+		job.sheet.Handle, job.sheet.Binding = session.ID, job.q.ID
+		return p, sessionPath, job.sheet.release(s, p), nil
+	}
 	return p, sessionPath, closeSession, nil
 }
 
@@ -170,7 +203,11 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	if plan.Rewrite != "" {
 		sql = plan.Rewrite
 	}
-	if err := s.installTicket(ctx, p, sessionPath, sessionID, job, sql, bindings); err != nil {
+	binding := sessionID
+	if job.sheet.Binding != "" {
+		binding = job.sheet.Binding
+	}
+	if err := s.installTicket(ctx, p, sessionPath, binding, job, sql, bindings); err != nil {
 		return q, err
 	}
 	var active bool
@@ -178,6 +215,7 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 		WHERE id=$1 AND state='running' AND NOT cancel_requested AND worker_deadline>now())`, sessionID).Scan(&active); err != nil || !active {
 		return q, errors.New("SQL run is no longer active")
 	}
+	engineStart := time.Now()
 	_, err = s.clients.engine(ctx, p, http.MethodPost, sessionPath+"/operations/statement", map[string]any{
 		"statement": sql, "runAsync": true, "queryTimeout": int(s.cfg.Timeout.Seconds()),
 	}, &operation)
@@ -210,6 +248,7 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 		nextLogCheck = time.Now().Add(3 * time.Second)
 		s.sampleOperationLog(ctx, p, op, q.ID, &log)
 	})
+	q.Times.Engine = time.Since(engineStart).Milliseconds()
 	var failure engineFailure
 	if !errors.Is(err, errEngineOperationIdentity) && (log.count > 0 || err != nil) {
 		logCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -234,6 +273,7 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 		return q, nil
 	}
 
+	materialize := time.Now()
 	var metadata struct {
 		Columns []column `json:"columns"`
 	}
@@ -246,6 +286,7 @@ func (s *Server) executeStatement(ctx context.Context, job work, p Profile, sess
 	}
 	q.Columns = metadata.Columns
 	q, err = s.savePages(ctx, p, op, q)
+	q.Times.Result = time.Since(materialize).Milliseconds()
 	return q, err
 }
 

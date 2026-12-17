@@ -157,6 +157,9 @@ func RenderNode(node domain.WorkflowNode, baseline time.Time, zone, taskID strin
 		}
 		values[k] = expanded
 	}
+	if node.Kind == "sql" {
+		return renderSQL(node, values, baseline, zone, taskID, attempt)
+	}
 	manifest, err := service.RenderManifest(node.Manifest, node.Namespace, node.Parameters, values)
 	if err != nil {
 		return "", "", err

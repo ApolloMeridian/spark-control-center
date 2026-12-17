@@ -64,7 +64,13 @@ func (s *Service) observeTasks(ctx context.Context) (map[string]taskObservation,
 			defer workers.Done()
 			for task := range jobs {
 				step, cancel := context.WithTimeout(ctx, 5*time.Second)
-				app, err := s.apps.GetWorkflowApplication(step, task.Namespace, task.ApplicationName)
+				var app domain.SparkApplication
+				var err error
+				if task.Kind == "sql" {
+					app.State, err = s.queryState(step, task)
+				} else {
+					app, err = s.apps.GetWorkflowApplication(step, task.Namespace, task.ApplicationName)
+				}
 				cancel()
 				mu.Lock()
 				result[observationKey(task)] = taskObservation{app, err}
@@ -132,7 +138,7 @@ func (s *Service) runAuthorized(ctx context.Context, run domain.WorkflowRun) boo
 		return false
 	}
 	for _, node := range run.Snapshot.Nodes {
-		if s.namespace(user, node.Namespace) != nil {
+		if s.namespace(user, node.Namespace) != nil || (node.Kind == "sql" && (!s.cfg.SQLEnabled || !user.Can("sqlQuery"))) {
 			return false
 		}
 	}
@@ -175,6 +181,9 @@ func (s *Service) performEffect(ctx context.Context, e workflowEffect) (effectRe
 	run, task, err := s.effectRun(ctx, e)
 	if err != nil {
 		return effectResult{}, err
+	}
+	if task.Kind == "sql" {
+		return s.sqlEffect(ctx, e, run, task)
 	}
 	app, err := s.apps.GetWorkflowApplication(ctx, task.Namespace, task.ApplicationName)
 	if err != nil && !apiStatus(err, 404) {
@@ -326,22 +335,28 @@ func (s *Service) ackEffect(ctx context.Context, e workflowEffect, result effect
 				task.Status, task.FinishedAt = "cancelled", stamp(now)
 			}
 		case result.Accepted && e.Kind == "submit":
-			task.ApplicationUID = result.UID
+			if task.Kind == "sql" {
+				task.QueryID = result.UID
+			} else {
+				task.ApplicationUID = result.UID
+			}
 			task.Status, task.Message, task.NextAttemptAt = "running", "", ""
-			if _, err = tx.Exec(ctx, `INSERT INTO workflow_resources(namespace,application_name,task_id,tenant_id) VALUES($1,$2,$3,$4) ON CONFLICT(namespace,application_name) DO UPDATE SET task_id=EXCLUDED.task_id,tenant_id=EXCLUDED.tenant_id`, task.Namespace, task.ApplicationName, task.ID, run.Snapshot.TenantID); err != nil {
-				return err
+			if task.Kind != "sql" {
+				if _, err = tx.Exec(ctx, `INSERT INTO workflow_resources(namespace,application_name,task_id,tenant_id) VALUES($1,$2,$3,$4) ON CONFLICT(namespace,application_name) DO UPDATE SET task_id=EXCLUDED.task_id,tenant_id=EXCLUDED.tenant_id`, task.Namespace, task.ApplicationName, task.ID, run.Snapshot.TenantID); err != nil {
+					return err
+				}
 			}
 			if run.Status == "cancelling" || !authorized || terminal(run.Status) {
 				if err = enqueueEffect(ctx, tx, run, *task, "kill"); err != nil {
 					return err
 				}
 			}
-			if _, err = tx.Exec(ctx, `INSERT INTO operation_audit(id,namespace,application_name,operator_name,operation,reason,occurred_at,result,message,tenant_id) VALUES($1,$2,$3,$4,'WORKFLOW_TASK_DISPATCH','',now(),'SUCCESS',$5,$6)`, id("audit"), task.Namespace, task.ApplicationName, run.CreatedBy, fmt.Sprintf("run=%s node=%s attempt=%d", run.ID, task.NodeID, task.Attempt), run.Snapshot.TenantID); err != nil {
+			if _, err = tx.Exec(ctx, `INSERT INTO operation_audit(id,namespace,application_name,operator_name,operation,reason,occurred_at,result,message,tenant_id) VALUES($1,$2,$3,$4,'WORKFLOW_TASK_DISPATCH','',now(),'SUCCESS',$5,$6)`, id("audit"), task.Namespace, task.ApplicationName, run.CreatedBy, fmt.Sprintf("run=%s node=%s attempt=%d resourceId=%s", run.ID, task.NodeID, task.Attempt, result.UID), run.Snapshot.TenantID); err != nil {
 				return err
 			}
 		case result.Accepted && e.Kind == "kill":
 			task.CancelRequested = true
-			task.Message = "termination requested; waiting for Kubernetes terminal state"
+			task.Message = "termination requested; waiting for terminal state"
 		}
 		if err = s.finishRun(ctx, tx, &run, now); err != nil {
 			return err

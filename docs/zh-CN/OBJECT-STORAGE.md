@@ -1,20 +1,47 @@
-# 对象存储插件（1.6.0）
+# 对象存储插件
 
 这是可选的独立无状态服务，不是嵌入 MinIO Console。默认关闭，不创建插件资源，不要求存储凭证，不改变已有 Spark 作业/工作流能力。
+
+## 数据预览和开发操作
+
+拥有 `read` 的用户可以打开 Parquet、Avro、ORC 文件。插件按对象版本读取并在同一 Pod 的独立容器内解码，每副本同时处理一个预览。文件上限 16 MiB，样本最多 50 行、64 列，长值截断。高压缩比或复杂对象可能超出解码资源上限。
+
+选择要检查的列，粘贴每行一个值，点击「搜索整个文件」或按 `Ctrl+Enter`。默认按单元格文本精确匹配并区分大小写，也可选择忽略大小写的包含匹配。空行和重复值会自动去掉，每行去除首尾空白，最多 20 个值，每个最多 256 个字符。建议已知列名时指定该列，减少比较开销。
+
+- 插件扫描整个文件中的完整值。选「所有列」也会检查预览未显示的列。查询每个值的命中行数，同一行可命中多个值，汇总按行去重。空值按 `NULL`、布尔值按 `true` / `false`、二进制按小写十六进制搜索。
+- 命中列表按文件顺序最多返回前 50 行，标明从 1 开始的行号和首个命中列。返回内容受 384 KiB 行数据预算限制。超过展示上限后继续统计，查看每个值旁的计数即可确认是否存在。
+- 仅手动提交触发搜索，每次会按预览时的对象版本重新读取一次文件。多值共用同一次扫描。每副本仅允许一个预览或搜索，扫描按批次限速，每次限制 6 秒 CPU 时间，整个请求最多 25 秒。超时、解码失败或文件已变更时不能推断值不存在。重置直接恢复原预览。
+
+### 宽表内存和故障排查
+
+Parquet 和 ORC 每组最多解码 8 个顶层列。预览只读取前 64 列。指定列搜索先扫描该列，随后从同一份内存数据分组补齐前 50 条命中的展示列。全列搜索按 Parquet 行组或 ORC 条带合并命中，跨列的同一个值在同一行只计一次。Avro 仍按记录读取。
+
+`objectStorage.limits.previewDecodeMemoryMiB` 默认为 `72`，可设为 `32` 至 `384` 的整数。解码器加载依赖后一次性设置地址空间上限，为输入预留 16 MiB，再加上该解码预算。总上限为 768 MiB。若超宽单列、嵌套列或大型字典仍触发 `preview_memory_limit`，先确认 Pod 给插件本身、并发传输和解码依赖预留了内存，再尝试 `128`。
+
+升级时同时更新对象存储镜像和 Chart。沿用已有 values 即可。每个插件 Pod 的 `object-storage` 和 `preview-decoder` 使用同一镜像，通过专用 Unix 套接字传输数据。解码器启动一次，逐次处理请求，不挂载存储或数据库凭据，不开 TCP 端口。它额外申请 10m CPU、64 MiB 内存，CPU 上限 1 核，内存上限为 184 MiB 加解码预算，默认 256 MiB。仅替换镜像而保留旧 Chart 会继续使用逐次启动解码进程的模式。
+
+```bash
+kubectl -n spark-console logs -l app.kubernetes.io/component=object-storage -c preview-decoder --tail=10
+kubectl -n spark-console logs -l app.kubernetes.io/component=object-storage -c object-storage --since=30m | grep 'object preview failed'
+```
+
+失败日志包含错误码、文件格式、大小、解码预算、退出码和耗时，不记录对象路径、搜索词或文件内容。`preview_cpu_limit` 表示 CPU 时间耗尽，`preview_timeout` 表示请求超时，`preview_incomplete` 表示数据提前结束。对照 `source_bytes_read` 与 `size_bytes` 判断对象流是否读足。`preview_read_failed` 表示对象存储读取报错。`preview_decoder_unavailable` 表示解码器不可用。`stage=connect` 时查看解码容器日志和共享卷，`stage=start` 表示仍在使用旧模式。`errno` 对应操作系统错误号，`signal` 表示旧模式下子进程收到的信号。旧模式的退出码 24 对应资源限制设置，25 对应解码依赖导入失败。容器禁止调整进程优先级时仍会执行 CPU 限流和内存限制，已有更低的资源上限会保留。遇到 `preview_unsupported` 或 `preview_invalid_file` 时，请检查编码、列类型和文件完整性。
+
+文件操作菜单可打开 `.sql` 工作表、导入 SparkApplication YAML，或根据 PySpark 和 JAR 文件生成作业草稿。请先核对镜像、服务账号、主类及运行时存储权限。控制台不会将插件凭证复制给 Spark，也不会自动执行文件。
 
 ## 构建与安装
 
 ```bash
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.0 .
+docker build -t spark-control-center:1.8.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
 helm package charts/spark-control-center
 
 # 首次部署时创建单文件配置；已配置过的文件不要覆盖。
-helm show values ./spark-control-center-1.6.0.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.8.0.tgz > values-production.local.yaml
 # 修改此文件中的镜像仓库、Endpoint、bucket、认证、数据库和初始授权。
 # 根据内网实际仓库分别 docker tag / docker push 三个镜像。
-helm upgrade --install spark-console ./spark-control-center-1.6.0.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.8.0.tgz \
   --namespace spark-console --create-namespace \
   -f values-production.local.yaml
 ```
@@ -120,7 +147,7 @@ npm install
 npm test
 npm run build
 node scripts/object-storage-local-test.mjs
-QA_VERSION=1.6.0 node scripts/container-object-storage-smoke.mjs
+QA_VERSION=1.8.0 node scripts/container-object-storage-smoke.mjs
 node scripts/object-storage-helm-test.mjs
 ```
 

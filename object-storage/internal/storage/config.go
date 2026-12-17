@@ -68,6 +68,7 @@ func (c Config) ExpandedBootstrap() ([]Bootstrap, error) {
 }
 
 type Config struct {
+	PreviewDecodeMemoryMiB int             `json:"previewDecodeMemoryMiB"`
 	SQLResults             *ResultLocation `json:"sqlResults,omitempty"`
 	Connections            []Connection    `json:"connections"`
 	Bootstrap              []Bootstrap     `json:"bootstrapGrants"`
@@ -93,6 +94,12 @@ func LoadConfig(path string) (Config, error) {
 	return c, c.Validate()
 }
 func (c *Config) Validate() error {
+	if c.PreviewDecodeMemoryMiB == 0 {
+		c.PreviewDecodeMemoryMiB = 72
+	}
+	if c.PreviewDecodeMemoryMiB < 32 || c.PreviewDecodeMemoryMiB > 384 {
+		return fmt.Errorf("previewDecodeMemoryMiB must be between 32 and 384")
+	}
 	if c.TextMaxBytes == 0 {
 		c.TextMaxBytes = TextLimit
 	}

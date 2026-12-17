@@ -1,6 +1,13 @@
 # Projects, workflows and scheduled Spark jobs
 
-Orchestration persists configuration, scheduling cursors and execution state in PostgreSQL. It does not depend on an external DolphinScheduler installation and runs only SparkApplication nodes, not arbitrary scripts.
+SparkApplication and Spark SQL tasks can share a DAG. The scheduler keeps the workflow definition, cursor and run state in PostgreSQL.
+
+## SQL nodes
+
+Enable SQL and grant workflow editing, SQL access and the required object privileges. Select **Spark SQL** in the task editor. Enter SQL or copy a saved version into the workflow. This copy is visible to project readers. Keep credentials out of SQL. The node namespace still controls project access. SQL runs in the configured Kyuubi deployment with the manual, schedule or backfill owner's identity. Re-save the schedule after a workflow version change to approve the new definition.
+
+Each attempt has a unique request key and an isolated session. Dry run checks planning. Runtime grants are checked again for each statement. Statements requiring interactive confirmation cannot run unattended. Use `$[yyyy-MM-dd-1]` or declared `{{name}}` values. Retry can repeat previously committed statements, so use idempotent writes. Follow the query ID in task history to inspect the result with your own permissions.
+
 
 ## Find a run
 
@@ -20,7 +27,7 @@ Workflow manage permission includes configuration, execution, backfill and run c
 2. Add SparkApplication YAML nodes or select a specific template version. Set defaults and date expressions in the typed parameter-definition form; there is no separate runtime-values YAML editor. Existing stored overrides remain compatible until the parameter definitions are edited.
 3. Drag a border port onto another task to connect, or select upstream tasks in the form. Multiple incoming/outgoing dependencies are supported and reflected in both views. Links automatically choose facing ports based on node positions. Select a link to remove it; keyboard users can press Enter on a port, then select a downstream task. Drag nodes to arrange the DAG. Cycles, unknown dependencies and duplicate IDs are rejected by both UI and backend.
 4. Save. Each save creates an immutable version containing the entire DAG, node YAML, selected template version, parameter definitions and values.
-5. Use **Run → Dry run & preview** to inspect generated manifests. Each actual dispatch also performs Kubernetes server-side dry-run before CREATE. Manual execution defaults to the current time as its parameter baseline.
+5. Use **Run → Dry run & preview** to inspect generated manifests. SparkApplication dispatches also run a Kubernetes server-side dry run before CREATE. Manual execution defaults to the current time as its parameter baseline.
 
 Dependencies require **all upstream tasks to succeed**. Independent branches run concurrently within workflow and global limits. An upstream terminal failure skips its dependants. Node retries are bounded (0–10) with exponential backoff from 10 seconds, capped at five minutes. Configure Spark `restartPolicy: Never` when the workflow should own retries; otherwise the Spark operator's own retries occur inside an orchestration attempt.
 

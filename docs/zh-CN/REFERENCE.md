@@ -55,6 +55,8 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/object-storage/policies` |
 | POST | `/v1/object-storage/policies` |
 | DELETE | `/v1/object-storage/policies/{id}` |
+| GET | `/v1/object-storage/preview` |
+| POST | `/v1/object-storage/preview` |
 | GET | `/v1/object-storage/text` |
 | POST | `/v1/object-storage/text` |
 | PUT | `/v1/object-storage/text` |
@@ -104,6 +106,9 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/sql/scripts` |
 | DELETE | `/v1/sql/scripts/{id}` |
 | PUT | `/v1/sql/scripts/{id}` |
+| GET | `/v1/sql/scripts/{id}/versions` |
+| DELETE | `/v1/sql/scripts/{id}/versions/{version}` |
+| POST | `/v1/sql/scripts/{id}/versions/{version}` |
 | GET | `/v1/sql/table` |
 | GET | `/v1/sql/table/ddl` |
 | GET | `/v1/sql/table/evolution` |
@@ -111,6 +116,7 @@ JSON 模型见 `src/types.ts`、`src/workflows.ts`、`src/objectStorage.ts` 与 
 | GET | `/v1/sql/tables` |
 | GET | `/v1/sql/view` |
 | GET | `/v1/sql/views` |
+| DELETE | `/v1/sql/worksheets/{id}` |
 | GET | `/v1/stream` |
 | GET | `/v1/templates` |
 | POST | `/v1/templates` |
@@ -253,6 +259,9 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 - `console_sql_grants`
 - `console_sql_permissions`
 - `console_sql_queries`
+- `console_sql_scripts`
+- `console_sql_versions`
+- `console_sql_worksheets`
 - `live_applications`
 - `local_user_sessions`
 - `local_users`

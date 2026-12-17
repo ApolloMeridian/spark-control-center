@@ -15,6 +15,7 @@ type Project struct {
 	CreatedAt   string `json:"createdAt"`
 }
 type WorkflowNode struct {
+	Kind            string              `json:"kind,omitempty"`
 	ID              string              `json:"id"`
 	Name            string              `json:"name"`
 	Namespace       string              `json:"namespace"`
@@ -73,6 +74,8 @@ type WorkflowRun struct {
 	Tasks       []TaskRun `json:"tasks"`
 }
 type TaskRun struct {
+	Kind            string `json:"kind,omitempty"`
+	QueryID         string `json:"queryId,omitempty"`
 	ApplicationUID  string `json:"applicationUid,omitempty"`
 	CancelRequested bool   `json:"cancelRequested,omitempty"`
 	TimedOut        bool   `json:"timedOut,omitempty"`
@@ -92,6 +95,7 @@ type TaskRun struct {
 	Message         string `json:"message"`
 }
 type WorkflowSchedule struct {
+	SQLVersion int    `json:"sqlVersion,omitempty"`
 	ID         string `json:"id"`
 	ProjectID  string `json:"projectId"`
 	WorkflowID string `json:"workflowId"`

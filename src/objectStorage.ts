@@ -88,6 +88,25 @@ export interface StorageObject {
   directory: boolean;
   readOnly?: boolean;
 }
+export interface PreviewSearch {
+  keys: string[];
+  version: string;
+  column?: number;
+  exact: boolean;
+}
+
+export interface DataPreview {
+  version: string;
+  columns: string[];
+  rows: unknown[][];
+  truncated: boolean;
+  hits: { row: number; column: string }[];
+  scanned: number;
+  matched: number;
+  counts: number[];
+  complete: boolean;
+}
+
 export interface StorageTarget {
   connection: string;
   bucket: string;
@@ -231,6 +250,12 @@ const apiService = {
     if (options.refresh) params.set("refresh", "true");
     return request<StoragePage>(`/objects?${params}`, {}, signal);
   },
+  preview: (t: StorageTarget, search?: PreviewSearch, signal?: AbortSignal) =>
+    request<DataPreview>(
+      "/preview?" + query(t),
+      search ? { method: "POST", body: JSON.stringify(search) } : {},
+      signal,
+    ),
   text: (t: StorageTarget) => request<StorageText>(`/text?${query(t)}`),
   create: (t: StorageTarget, content: string) =>
     request<StorageObject>(`/text?${query(t)}`, {
@@ -525,6 +550,11 @@ const mockService: typeof apiService = {
       page,
     };
   },
+  preview: async (
+    _t: StorageTarget,
+  ): Promise<DataPreview> => {
+    throw new StorageError("preview_decode_failed");
+  },
   text: async (t) => {
     check(t, "read");
     const x = fixture[keyOf(t)];
@@ -643,10 +673,22 @@ const mockService: typeof apiService = {
     return {};
   },
   operations: async () => audits,
- auditPage:async f=>{
- const items=audits.filter(x=>(!f.q||JSON.stringify(x).toLowerCase().includes(f.q.toLowerCase()))&&(!f.operator||x.user===f.operator)&&(!f.operation||x.action===f.operation)&&(!f.result||x.result===f.result)&&(!f.tenant||x.tenantId===f.tenant)&&(!f.from||x.created>=f.from)&&(!f.to||x.created<=f.to))
- return {items:items.slice((f.page-1)*f.pageSize,f.page*f.pageSize),total:items.length}
- },
+  auditPage: async (f) => {
+    const items = audits.filter(
+      (x) =>
+        (!f.q || JSON.stringify(x).toLowerCase().includes(f.q.toLowerCase())) &&
+        (!f.operator || x.user === f.operator) &&
+        (!f.operation || x.action === f.operation) &&
+        (!f.result || x.result === f.result) &&
+        (!f.tenant || x.tenantId === f.tenant) &&
+        (!f.from || x.created >= f.from) &&
+        (!f.to || x.created <= f.to),
+    );
+    return {
+      items: items.slice((f.page - 1) * f.pageSize, f.page * f.pageSize),
+      total: items.length,
+    };
+  },
   download: (t) => {
     check(t, "download");
     const x = fixture[keyOf(t)];

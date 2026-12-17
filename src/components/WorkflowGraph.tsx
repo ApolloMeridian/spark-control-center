@@ -297,7 +297,7 @@ export function WorkflowGraph({
                 <span>
                   <strong>{n.name}</strong>
                   <small>
-                    {n.namespace} ·{" "}
+                    {n.kind==="sql"?"SQL · ":""}{n.namespace} ·{" "}
                     {n.templateId
                       ? `Template v${n.templateVersion}`
                       : "SparkApplication"}

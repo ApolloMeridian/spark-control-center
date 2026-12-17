@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"context"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -80,6 +82,60 @@ func TestInternalIdentityAndEncryptedTickets(t *testing.T) {
 		t.Fatal("ticket user substitution")
 	}
 }
+func TestPreviewSourceErrors(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		err  error
+		want string
+	}{
+		{"data", io.EOF, "preview_decode_failed"},
+		{"da", io.EOF, "preview_incomplete"},
+		{"da", io.ErrUnexpectedEOF, "preview_incomplete"},
+		{"", io.ErrClosedPipe, "preview_read_failed"},
+	} {
+		src := io.MultiReader(strings.NewReader(tc.data), previewFailure{tc.err})
+		body := &previewInput{LimitedReader: io.LimitedReader{R: src, N: 4}}
+		_, _ = io.Copy(io.Discard, body)
+		if got := previewErrorCode(t.Context(), 1, 0, body); got != tc.want {
+			t.Errorf("source %v at %d bytes: got %s, want %s", tc.err, len(tc.data), got, tc.want)
+		}
+	}
+}
+
+type previewFailure struct{ err error }
+
+func (r previewFailure) Read([]byte) (int, error) { return 0, r.err }
+
+func TestPreviewErrorCodes(t *testing.T) {
+	for _, tc := range []struct {
+		exit      int
+		cpu       time.Duration
+		remaining int64
+		code      string
+	}{
+		{20, time.Second, 0, "preview_memory_limit"},
+		{21, time.Second, 0, "preview_unsupported"},
+		{22, time.Second, 0, "preview_invalid_file"},
+		{-1, 6 * time.Second, 0, "preview_cpu_limit"},
+		{23, time.Second, 5, "preview_incomplete"},
+		{24, time.Second, 0, "preview_decoder_unavailable"},
+		{25, time.Second, 0, "preview_decoder_unavailable"},
+		{26, 6 * time.Second, 0, "preview_cpu_limit"},
+		{1, time.Second, 5, "preview_decoder_unavailable"},
+		{-1, 0, 5, "preview_decoder_unavailable"},
+		{1, time.Second, 0, "preview_decode_failed"},
+	} {
+		if got := previewErrorCode(t.Context(), tc.exit, tc.cpu, &previewInput{LimitedReader: io.LimitedReader{N: tc.remaining}}); got != tc.code {
+			t.Errorf("expected %s, got %s", tc.code, got)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if got := previewErrorCode(ctx, -1, 0, &previewInput{}); got != "preview_timeout" {
+		t.Fatal(got)
+	}
+}
+
 func TestConfigurationFailClosed(t *testing.T) {
 	c := Config{Connections: []Connection{{ID: "gcs", Name: "GCS", Provider: "gcs", Buckets: []string{"bucket"}}}}
 	if e := c.Validate(); e == nil {
@@ -89,6 +145,16 @@ func TestConfigurationFailClosed(t *testing.T) {
 	if e := c.Validate(); e != nil {
 		t.Fatal(e)
 	}
+	if c.PreviewDecodeMemoryMiB != 72 {
+		t.Fatal("default decoder budget")
+	}
+	for _, budget := range []int{31, 32, 128, 384, 385} {
+		c.PreviewDecodeMemoryMiB = budget
+		if (c.Validate() == nil) != (budget >= 32 && budget <= 384) {
+			t.Fatalf("unexpected validation for decoder budget %d", budget)
+		}
+	}
+	c.PreviewDecodeMemoryMiB = 72
 	if c.TextMaxBytes != TextLimit {
 		t.Fatal("default text limit")
 	}

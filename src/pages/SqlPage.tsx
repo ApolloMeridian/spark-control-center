@@ -1,3 +1,5 @@
+import {ResultGrid} from "../components/ResultGrid";
+import {useInRouterContext, useLocation, useNavigate} from "react-router-dom";
 import {useUnsaved} from '../unsaved';
 import {
   Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Table, Tabs,
@@ -24,8 +26,28 @@ interface Grant {
 }
 
 interface Query {
+  cost?: {
+    samples: number;
+    seconds: number;
+    coreSeconds: number;
+    gibSeconds: number;
+    maxExecutors: number;
+  };
+  finishedAt?: string;
+  timings?: {
+    sessionMs: number;
+    reused: boolean;
+    engineMs: number;
+    resultMs: number;
+  };
   id: string;
-  state: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  state:
+    | "queued"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "cancelled"
+    | "interrupted";
   tables: string[] | null;
   columns: { columnName: string; dataType: string }[] | null;
   rowCount: number;
@@ -103,8 +125,13 @@ const riskLabels = {
   "replace-table": ["Replace existing table", "替换现有表"],
 } as const;
 type SqlRisk = { kind: keyof typeof riskLabels; resource: string; statement: number };
-type SqlSubmission = { sql: string; requestId: string; acknowledgedRisks?: string[] };
-
+type SqlSubmission = {
+  worksheetId?: string;
+  worksheetRevision?: string;
+  sql: string;
+  requestId: string;
+  acknowledgedRisks?: string[];
+};
 function confirmationRisks(error: unknown): SqlRisk[] | undefined {
   if (!(error instanceof SqlRequestError) || error.status !== 409 || error.payload.code !== "SQL_RISK_CONFIRMATION_REQUIRED") return;
   const risks = error.payload.risks;
@@ -114,19 +141,29 @@ function confirmationRisks(error: unknown): SqlRisk[] | undefined {
 
 const jsonBody = (method: string, body: object): RequestInit => ({
   method,
-  headers: { "Content-Type": "application/json" },
+  headers: { "Content-Type": "application/json","X-Requested-With":"SparkControlCenter" },
   body: JSON.stringify(body),
 });
 
-const cell = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
+
 const duration = (milliseconds: number) => milliseconds < 1000 ? `${milliseconds} ms` : `${(milliseconds / 1000).toFixed(1)} s`;
 const types = ["SELECT", "DDL", "DML", "SESSION", "METADATA", "MAINTENANCE", "SCRIPT"];
 const typeColors: Record<string, string> = {
   SELECT: "blue", DDL: "purple", DML: "orange", SESSION: "gold", METADATA: "lime", MAINTENANCE: "cyan", SCRIPT: "geekblue",
 };
-type Worksheet = { id: string; name: string; sql: string; queryId?: string };
-const firstSheet: Worksheet = { id: "worksheet-1", name: "SQL 1", sql: "SELECT 1 AS result" };
-type SavedScript = { id: string; name: string; sql: string; updatedAt: string };
+type Worksheet = { id: string; name: string; sql: string; queryId?: string; revision?: string };
+const firstSheet: Worksheet = {
+  id: newId(),
+  name: "SQL 1",
+  sql: "SELECT 1 AS result",
+};
+type SavedScript = {
+  version: number;
+  id: string;
+  name: string;
+  sql: string;
+  updatedAt: string;
+};
 
 function newId() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -168,12 +205,26 @@ const scriptTemplates = [
 function drafts(key: string): Worksheet[] {
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
-    if (Array.isArray(saved) && saved.length && saved.length <= 12 &&
-      saved.every((sheet) => typeof sheet?.id === "string" && typeof sheet?.name === "string" && typeof sheet?.sql === "string")) {
-      return saved;
+    if (
+      Array.isArray(saved) &&
+      saved.length &&
+      saved.length <= 12 &&
+      saved.every(
+        (sheet) =>
+          typeof sheet?.id === "string" &&
+          typeof sheet?.name === "string" &&
+          typeof sheet?.sql === "string",
+      )
+    ) {
+      return saved.map((sheet) => ({
+        ...sheet,
+        id: /^[a-f0-9-]{36}$/.test(sheet.id) ? sheet.id : newId(),
+      }));
     }
-  } catch { /* The editor also works without browser storage. */ }
-  return [firstSheet];
+  } catch {
+    /* The editor also works without browser storage. */
+  }
+  return [{ ...firstSheet, id: newId() }];
 }
 
 function HistoryStatement({ id, en, onLoad }: { id: string; en: boolean; onLoad?: (sql: string) => void }) {
@@ -231,11 +282,33 @@ function QueryDiagnostics({ item, en, onLogView, visible }: { item: Query; en: b
 
 export default function SqlPage() {
   const { session } = useAuth();
-  const key = session ? `spark-console:sql-worksheets:${session.tenantId}:${session.id}` : "";
-  return <SqlWorkbench key={key} draftKey={key} />;
+  const key = session
+    ? `spark-console:sql-worksheets:${session.tenantId}:${session.id}`
+    : "";
+  return useInRouterContext() ? (
+    <RoutedWorkbench key={key} draftKey={key} />
+  ) : (
+    <SqlWorkbench key={key} draftKey={key} />
+  );
+}
+function RoutedWorkbench({ draftKey }: { draftKey: string }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [initial] = useState(
+    () =>
+      location.state as {
+        file?: string;
+        sql?: string;
+        queryId?: string;
+      } | null,
+  );
+  useEffect(() => {
+    if (initial) navigate(location.pathname, { replace: true, state: null });
+  }, []);
+  return <SqlWorkbench draftKey={draftKey} initial={initial} />;
 }
 
-function SqlWorkbench({ draftKey }: { draftKey: string }) {
+function SqlWorkbench({ draftKey, initial }: { draftKey: string; initial?:{file?:string;sql?:string;queryId?:string}|null }) {
   const { locale } = useI18n();
   const en = locale === "en-US";
   const {message,modal}=App.useApp();
@@ -245,7 +318,31 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
  useUnsaved(draftFailure)
  const [pollError,setPollError]=useState('');
  const [retryCount,retry]=useState(0);
- const [sheets, setSheets] = useState(() => draftKey ? drafts(draftKey) : [firstSheet]);
+ const [sheets, setSheets] = useState<Worksheet[]>(() => {
+   const saved = draftKey ? drafts(draftKey) : [firstSheet];
+   if (initial && (initial.queryId || initial.sql) && saved.length < 12)
+     return [
+       {
+         id: newId(),
+         name: initial.file || (en ? "Workflow query" : "工作流查询"),
+         sql: initial.sql || "",
+         queryId: initial.queryId,
+       },
+       ...saved,
+     ];
+   return saved;
+ });
+ useEffect(() => {
+   if (
+     initial &&
+     sheets.length === 12 &&
+     (sheets[0].queryId !== initial.queryId ||
+       sheets[0].sql !== (initial.sql || ""))
+   )
+     message.warning(
+       en ? "Close a worksheet and try again" : "请关闭工作表后重试",
+     );
+ }, []);
   const [sheetId, setSheetId] = useState(() => sheets[0].id);
   const worksheet = sheets.find((sheet) => sheet.id === sheetId) ?? sheets[0];
   const sql = worksheet.sql;
@@ -313,6 +410,7 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   }, []);
   const [library, setLibrary] = useState(false);
   const [savedScripts, setSavedScripts] = useState<SavedScript[]>([]);
+  const [versions,setVersions]=useState<SavedScript[]>([]);
   const [scriptName, setScriptName] = useState("");
   const notify = useCallback((error: unknown) => {
     void message.error(error instanceof Error ? error.message : String(error));
@@ -439,25 +537,71 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   const queryExpired = !!displayed && expired(displayed);
   const resultId = displayed?.id;
   const pages = queryExpired ? 0 : displayed?.pages ?? 0;
+  const [expandedID, expand] = useState("");
+  const [progress, report] = useState(0);
+  const whole = !!resultId && expandedID === resultId && pages > 1;
   useEffect(() => {
-    setRows([]);
+    expand("");
+    setPage(1);
+  }, [resultId]);
+  useEffect(() => {
+    setRows([]);report(0);
     if (!resultId || !pages || page > pages) return;
     const controller = new AbortController();
-    void request<{ rows: unknown[][] }>(`/queries/${resultId}/pages/${page}`, { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) setRows(data.rows); })
-      .catch((error) => { if (!controller.signal.aborted) notify(error); });
+    async function load() {
+      const collected: unknown[][] = [];
+      let budget = 16 * 1024 * 1024;
+      for (let i = whole ? 1 : page; i <= (whole ? pages : page); i++) {
+        const data = await request<{ rows: unknown[][] }>(
+          "/queries/" + resultId + "/pages/" + i,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (whole) {
+          budget -= new TextEncoder().encode(JSON.stringify(data.rows)).length;
+          if (budget < 0 || collected.length + data.rows.length > 10000)
+            throw new Error(
+              en
+                ? "Result too large for local analysis"
+                : "超出本地分析上限，请分页查看",
+            );
+          report(i);
+        }
+        collected.push(...data.rows);
+      }
+      report(0);
+      setRows(collected);
+    }
+    void load().catch((error) => {
+      if (!controller.signal.aborted) {
+        report(0);
+        expand("");
+        notify(error);
+      }
+    });
     return () => controller.abort();
-  }, [pages, page, resultId, notify]);
+  }, [pages,page,resultId,notify,whole,en]);
 
   async function submit(confirmed?: SqlSubmission) {
     if (loading || active(query) || (confirmation && !confirmed)) return;
-    const submission = confirmed ?? { sql: editor.current?.executionText() ?? sql, requestId: newId() };
+    const submission = confirmed ?? {
+      worksheetId: worksheet.id,
+      worksheetRevision: worksheet.revision ?? "",
+      sql: editor.current?.executionText() ?? sql,
+      requestId: newId(),
+    };
     if (!submission.sql.trim()) return;
     setLoading(true);
     try {
       const next = await request<{ id: string }>("/queries", jsonBody("POST", submission));
       confirm(undefined);
-      setQueryID(next.id);
+      setSheets((current) =>
+        current.map((sheet) =>
+          sheet.id === submission.worksheetId
+            ? { ...sheet, queryId: next.id, revision: next.id }
+            : sheet,
+        ),
+      );
       setRefreshHistory((value) => value + 1);
       setTab("result");
     } catch (error) {
@@ -465,6 +609,12 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
       if (risks) confirm({ submission, risks });
       else {
         confirm(undefined);
+        if (error instanceof SqlRequestError && error.payload.code === "SQL_WORKSHEET_CHANGED") {
+          message.warning(en
+            ? "Session expired or changed. Reset the session, then restore your namespace and temporary views before running again."
+            : "会话已过期或发生变化。请重置会话，重新设置命名空间并重建临时视图后再执行。");
+          return;
+        }
         if (error instanceof SqlRequestError && error.status === 400) {
           const detail = error.payload.error as { class?: string; line?: number; column?: number } | undefined;
           if (detail?.class === "PARSE_SYNTAX_ERROR" && Number.isInteger(detail.line) && Number.isInteger(detail.column) && detail.line! > 0 && detail.column! > 0) {
@@ -496,81 +646,426 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
   };
   const result = query ? (
     <Space direction="vertical" className="sql-full-width">
-      <Space wrap>{stateTag(query)}
-        {active(query) && <Typography.Text type="secondary">
-          {query.startedAt && `${en ? "Elapsed" : "已运行"} ${duration(Math.max(0, now - Date.parse(query.startedAt)))}`}
-          {runningStep && ` · ${en ? "Step" : "步骤"} ${runningStep.ordinal} / ${query.statementCount}`}
-        </Typography.Text>}
-        {query.state === "running" && <Tag>{(runningStep?.operationId ?? query.operationId)
-          ? (en ? "Submitted to Spark" : "已下发至 Spark")
-          : (en ? "Preparing engine session" : "正在准备引擎会话")}</Tag>}
-        {(runningStep?.operationId ?? displayed?.operationId) && <Typography.Text code copyable>
-          {runningStep?.operationId ?? displayed?.operationId}
-        </Typography.Text>}
-      </Space>
-      {!!query.steps?.length && <Tabs size="small" activeKey={selectedStepID ?? ""} onChange={selectStep} items={query.steps.map((step) => ({
-        key: step.id,
-        label: <Tooltip title={step.statementPreview}><Space>
-          {en ? `Statement ${step.ordinal}` : `语句 ${step.ordinal}`}
-          {step.operationName && <Typography.Text type="secondary">{step.operationName}</Typography.Text>}
-          {step.durationMs !== undefined && <Typography.Text type="secondary">{duration(step.durationMs)}</Typography.Text>}
-          {!!step.rowCount && <Typography.Text type="secondary">{step.rowCount.toLocaleString(locale)} {en ? "rows" : "行"}</Typography.Text>}
-          {stateTag(step)}
-        </Space></Tooltip>,
-      }))} />}
-      {selectedStep && active(selectedStep) && <HistoryStatement key={selectedStep.id} id={selectedStep.id} en={en} />}
-      {displayed && <QueryDiagnostics key={displayed.id} item={displayed} en={en} onLogView={watchOperationLog} visible={tab === "result"} />}
       <Space wrap>
-        {displayed?.safetyDefaults?.map((field) => <Tooltip key={field}
-          title={en ? "Safety setting added by the SQL gateway" : "SQL 网关自动补充的安全参数"}>
-          <Tag color="cyan">{field} =&gt; true</Tag>
-        </Tooltip>)}
-        {!queryExpired && !!displayed?.columns?.length && <Button href={apiUrl(`/v1/sql/queries/${displayed.id}/download`)}>{en ? "Download CSV" : "下载 CSV"}</Button>}
-        {displayed?.truncated && <Tag color="gold">{en ? "Result limit reached" : "已达结果上限"}</Tag>}
-        {queryExpired && <Tag color="gold">{expiredLabel}</Tag>}
-        {displayed?.resultState === "unavailable" && <Tag color="gold">{en ? "Result unavailable" : "结果不可访问"}</Tag>}
-        {displayed?.state === "succeeded" && (displayed.writeTable || displayed.resultState !== "none") &&
-          <Typography.Text type="secondary">{displayed.writeTable
-            ? (en ? "Rows appended to " : "已追加数据到 ") + displayed.writeTable
-            : `${displayed.rowCount?.toLocaleString(locale)??"—"} ${en ? "rows stored" : "行已保存"}`}</Typography.Text>}
+        {stateTag(query)}
+        {active(query) && (
+          <Typography.Text type="secondary">
+            {query.startedAt &&
+              `${en ? "Elapsed" : "已运行"} ${duration(Math.max(0, now - Date.parse(query.startedAt)))}`}
+            {runningStep &&
+              ` · ${en ? "Step" : "步骤"} ${runningStep.ordinal} / ${query.statementCount}`}
+          </Typography.Text>
+        )}
+        {query.state === "running" && (
+          <Tag>
+            {(runningStep?.operationId ?? query.operationId)
+              ? en
+                ? "Submitted to Spark"
+                : "已下发至 Spark"
+              : en
+                ? "Preparing engine session"
+                : "正在准备引擎会话"}
+          </Tag>
+        )}
+        {(runningStep?.operationId ?? displayed?.operationId) && (
+          <Typography.Text code copyable>
+            {runningStep?.operationId ?? displayed?.operationId}
+          </Typography.Text>
+        )}
       </Space>
-      {!queryExpired && !!displayed?.columns?.length && <Table
-        size="small" rowKey="id" pagination={false} scroll={{ x: "max-content" }}
-        columns={displayed.columns.map((column, i) => ({
-          key: i, title: column.columnName, render: (_, row) => cell(row.cells[i]),
-        }))}
-        dataSource={rows.map((cells, id) => ({ id, cells }))}
-      />}
-      {pages > 1 && <Space>
-        <Button disabled={page <= 1} onClick={() => setPage(page - 1)}>{en ? "Previous" : "上一页"}</Button>
-        <Select aria-label={en ? "Result page" : "结果页"} value={page} onChange={setPage} showSearch
-          options={Array.from({ length: pages }, (_, index) => ({ value: index + 1, label: String(index + 1) }))} />
-        <Button disabled={page >= pages} onClick={() => setPage(page + 1)}>{en ? "Next" : "下一页"}</Button>
-      </Space>}
+      {!!query.steps?.length && (
+        <Tabs
+          size="small"
+          activeKey={selectedStepID ?? ""}
+          onChange={selectStep}
+          items={query.steps.map((step) => ({
+            key: step.id,
+            label: (
+              <Tooltip title={step.statementPreview}>
+                <Space>
+                  {en ? `Statement ${step.ordinal}` : `语句 ${step.ordinal}`}
+                  {step.operationName && (
+                    <Typography.Text type="secondary">
+                      {step.operationName}
+                    </Typography.Text>
+                  )}
+                  {step.durationMs !== undefined && (
+                    <Typography.Text type="secondary">
+                      {duration(step.durationMs)}
+                    </Typography.Text>
+                  )}
+                  {!!step.rowCount && (
+                    <Typography.Text type="secondary">
+                      {step.rowCount.toLocaleString(locale)}{" "}
+                      {en ? "rows" : "行"}
+                    </Typography.Text>
+                  )}
+                  {stateTag(step)}
+                </Space>
+              </Tooltip>
+            ),
+          }))}
+        />
+      )}
+      {selectedStep && active(selectedStep) && (
+        <HistoryStatement key={selectedStep.id} id={selectedStep.id} en={en} />
+      )}
+      {displayed?.startedAt && (
+        <div className="sql-cost">
+          <Space wrap>
+            <span>
+              {en ? "Queue" : "排队"}{" "}
+              {duration(
+                Math.max(
+                  0,
+                  Date.parse(query.startedAt || displayed.startedAt) -
+                    Date.parse(query.createdAt),
+                ),
+              )}
+            </span>
+            {!!query.timings?.sessionMs && (
+              <span>
+                {query.timings.reused
+                  ? en
+                    ? "Session reuse"
+                    : "复用会话"
+                  : en
+                    ? "Session startup"
+                    : "启动会话"}{" "}
+                {duration(query.timings.sessionMs)}
+              </span>
+            )}
+            {!!displayed.timings?.engineMs && (
+              <span>
+                {en ? "Kyuubi execution" : "引擎执行"}{" "}
+                {duration(displayed.timings.engineMs)}
+              </span>
+            )}
+            {!!displayed.timings?.resultMs && (
+              <span>
+                {en ? "Save results" : "保存结果"}{" "}
+                {duration(displayed.timings.resultMs)}
+              </span>
+            )}
+            {displayed.finishedAt && (
+              <span>
+                {en ? "Total after queue" : "出队后总耗时"}{" "}
+                {duration(query.durationMs || 0)}
+              </span>
+            )}
+            {displayed.cost ? (
+              <>
+                <Tag color="blue">
+                  {en ? "Shared engine requests" : "共享引擎申请量"}
+                </Tag>
+                <b>{displayed.cost.coreSeconds.toFixed(2)} core·s</b>
+                <b>{displayed.cost.gibSeconds.toFixed(2)} GiB·s</b>
+                <span>
+                  {en ? "Sample coverage" : "采样覆盖"}{" "}
+                  {displayed.cost.seconds.toFixed(1)}s ·{" "}
+                  {en ? "Peak executors" : "Executor 峰值"}{" "}
+                  {displayed.cost.maxExecutors}
+                </span>
+              </>
+            ) : (
+              displayed.finishedAt && (
+                <Typography.Text type="secondary">
+                  {en ? "No matching engine samples" : "无匹配的引擎样本"}
+                </Typography.Text>
+              )
+            )}
+          </Space>
+        </div>
+      )}
+      {displayed && (
+        <QueryDiagnostics
+          key={displayed.id}
+          item={displayed}
+          en={en}
+          onLogView={watchOperationLog}
+          visible={tab === "result"}
+        />
+      )}
+      <Space wrap>
+        {displayed?.safetyDefaults?.map((field) => (
+          <Tooltip
+            key={field}
+            title={
+              en
+                ? "Safety setting added by the SQL gateway"
+                : "SQL 网关自动补充的安全参数"
+            }
+          >
+            <Tag color="cyan">{field} =&gt; true</Tag>
+          </Tooltip>
+        ))}
+        {!queryExpired && !!displayed?.columns?.length && (
+          <Button href={apiUrl(`/v1/sql/queries/${displayed.id}/download`)}>
+            {en ? "Download CSV" : "下载 CSV"}
+          </Button>
+        )}
+        {displayed?.truncated && (
+          <Tag color="gold">{en ? "Result limit reached" : "已达结果上限"}</Tag>
+        )}
+        {queryExpired && <Tag color="gold">{expiredLabel}</Tag>}
+        {displayed?.resultState === "unavailable" && (
+          <Tag color="gold">{en ? "Result unavailable" : "结果不可访问"}</Tag>
+        )}
+        {displayed?.state === "succeeded" &&
+          (displayed.writeTable || displayed.resultState !== "none") && (
+            <Typography.Text type="secondary">
+              {displayed.writeTable
+                ? (en ? "Rows appended to " : "已追加数据到 ") +
+                  displayed.writeTable
+                : `${displayed.rowCount?.toLocaleString(locale) ?? "—"} ${en ? "rows stored" : "行已保存"}`}
+            </Typography.Text>
+          )}
+      </Space>
+      {!queryExpired && !!displayed?.columns?.length && (
+        <ResultGrid
+          en={en}
+          key={resultId}
+          columns={displayed.columns.map((c) => c.columnName)}
+          rows={rows}
+          pageOnly={pages > 1 && !whole}
+        />
+      )}
+      {pages > 1 &&
+        displayed &&
+        displayed.rowCount <= 10000 &&
+        pages <= 100 && (
+          <Button
+            size="small"
+            onClick={() => expand(whole ? "" : displayed.id)}
+          >
+            {whole
+              ? progress
+                ? (en ? "Cancel loading" : "取消加载") +
+                  " " +
+                  progress +
+                  "/" +
+                  pages
+                : en
+                  ? "Return to pages"
+                  : "返回分页"
+              : en
+                ? "Filter and sort all saved rows"
+                : "加载全部已保存结果进行筛选排序"}
+          </Button>
+        )}
+      {pages > 1 && !whole && (
+        <Space>
+          <Button disabled={page <= 1} onClick={() => setPage(page - 1)}>
+            {en ? "Previous" : "上一页"}
+          </Button>
+          <Select
+            aria-label={en ? "Result page" : "结果页"}
+            value={page}
+            onChange={setPage}
+            showSearch
+            options={Array.from({ length: pages }, (_, index) => ({
+              value: index + 1,
+              label: String(index + 1),
+            }))}
+          />
+          <Button disabled={page >= pages} onClick={() => setPage(page + 1)}>
+            {en ? "Next" : "下一页"}
+          </Button>
+        </Space>
+      )}
     </Space>
-  ) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={en ? "No query selected" : "尚未选择查询"} />;
+  ) : (
+    <Empty
+      image={Empty.PRESENTED_IMAGE_SIMPLE}
+      description={en ? "No query selected" : "尚未选择查询"}
+    />
+  );
 
   return <div className="sql-workspace">
     <Typography.Title level={2}>{en ? "SQL workspace" : "SQL 工作台"}</Typography.Title>
-    <Drawer open={library} onClose={() => setLibrary(false)} title={en ? "SQL scripts" : "SQL 脚本"} width={500}>
+    <Drawer
+      open={library}
+      onClose={() => setLibrary(false)}
+      title={en ? "SQL scripts" : "SQL 脚本"}
+      width={500}
+    >
       <Space direction="vertical" className="sql-full-width">
         <Space>
-          <Input maxLength={100} value={scriptName} onChange={(event) => setScriptName(event.target.value)} placeholder={en ? "Script name" : "脚本名称"} />
-          <Button disabled={!scriptName.trim() || !sql.trim()} type="primary" onClick={() => void request(
-            `/scripts/${newId()}`, jsonBody("PUT", { name: scriptName, sql }),
-          ).then(() => { setScriptName(""); return refreshScripts(); }).catch(notify)}>{en ? "Save worksheet" : "保存工作表"}</Button>
+          <Input
+            maxLength={100}
+            value={scriptName}
+            onChange={(event) => setScriptName(event.target.value)}
+            placeholder={en ? "Script name" : "脚本名称"}
+          />
+          <Button
+            disabled={!scriptName.trim() || !sql.trim()}
+            type="primary"
+            onClick={() =>
+              void request(`/scripts/${newId()}`, jsonBody("PUT", { name: scriptName, sql }))
+                .then(() => {
+                  setScriptName("");
+                  return refreshScripts();
+                })
+                .catch(notify)
+            }
+          >
+            {en ? "Save worksheet" : "保存工作表"}
+          </Button>
         </Space>
         <Typography.Title level={5}>{en ? "Saved scripts" : "已保存脚本"}</Typography.Title>
-        {!savedScripts.length && <Typography.Text type="secondary">{en ? "No saved scripts" : "暂无保存的脚本"}</Typography.Text>}
-        {savedScripts.map((script) => <Space key={script.id} wrap>
-          <Button type="link" onClick={() => { addSheet(script.sql, script.name); setLibrary(false); }}>{script.name}</Button>
-          <Popconfirm title={en ? "Delete saved script?" : "删除已保存的脚本？"} onConfirm={() => request(
-            `/scripts/${script.id}`, { method: "DELETE", headers: { "X-Requested-With": "SparkControlCenter" } },
-          ).then(refreshScripts).catch(notify)}><Button danger type="link">{en ? "Delete" : "删除"}</Button></Popconfirm>
-        </Space>)}
+        {!savedScripts.length && (
+          <Typography.Text type="secondary">{en ? "No saved scripts" : "暂无保存的脚本"}</Typography.Text>
+        )}
+        {savedScripts.map((script) => (
+          <Space key={script.id} wrap>
+            <Button
+              type="link"
+              onClick={() => {
+                addSheet(script.sql, script.name);
+                setLibrary(false);
+              }}
+            >
+              {script.name} · v{script.version}
+            </Button>
+            <Popconfirm
+              title={en ? "Save this worksheet as a new version?" : "将当前工作表保存为新版本？"}
+              onConfirm={() =>
+                request(
+                  "/scripts/" + script.id,
+                  jsonBody("PUT", { sql, name: script.name, baseVersion: script.version }),
+                )
+                  .then(() => {
+                    setVersions([]);
+                    return refreshScripts();
+                  })
+                  .catch(notify)
+              }
+            >
+              <Button size="small" disabled={!sql.trim()}>
+                {en ? "New version" : "新版本"}
+              </Button>
+            </Popconfirm>
+            <Button
+              size="small"
+              onClick={() =>
+                void request<SavedScript[]>("/scripts/" + script.id + "/versions")
+                  .then(setVersions)
+                  .catch(notify)
+              }
+            >
+              {en ? "Versions" : "版本历史"}
+            </Button>
+            <Popconfirm
+              title={en ? "Delete saved script?" : "删除已保存的脚本？"}
+              onConfirm={() =>
+                request(`/scripts/${script.id}`, {
+                  method: "DELETE",
+                  headers: { "X-Requested-With": "SparkControlCenter" },
+                })
+                  .then(() => {
+                    setVersions([]);
+                    return refreshScripts();
+                  })
+                  .catch(notify)
+              }
+            >
+              <Button danger type="link">
+                {en ? "Delete" : "删除"}
+              </Button>
+            </Popconfirm>
+          </Space>
+        ))}
+        {versions.length > 0 && (
+          <Card
+            size="small"
+            title={versions[0].name}
+            extra={
+              <Button type="text" onClick={() => setVersions([])}>
+                ×
+              </Button>
+            }
+          >
+            <Collapse
+              items={versions.map((v) => {
+                const current = savedScripts.find((s) => s.id === v.id)?.version === v.version;
+                const change = (method: string) =>
+                  request("/scripts/" + v.id + "/versions/" + v.version, jsonBody(method, {}))
+                    .then(() => {
+                      setVersions([]);
+                      return refreshScripts();
+                    })
+                    .catch(notify);
+                return {
+                  key: v.version,
+                  label: (
+                    <Space>
+                      v{v.version} {current && <Tag color="blue">{en ? "Current" : "当前"}</Tag>}
+                      {formatTimestamp(new Date(v.updatedAt))}
+                    </Space>
+                  ),
+                  children: (
+                    <>
+                      <pre className="sql-versions">{v.sql}</pre>
+                      <Space>
+                        <Button
+                          onClick={() => {
+                            addSheet(v.sql, v.name + " v" + v.version);
+                            setLibrary(false);
+                          }}
+                        >
+                          {en ? "Open" : "打开"}
+                        </Button>
+                        <Popconfirm
+                          title={en ? "Restore this version?" : "恢复此版本？"}
+                          onConfirm={() => change("POST")}
+                        >
+                          <Button disabled={current}>{en ? "Restore" : "恢复"}</Button>
+                        </Popconfirm>
+                        <Popconfirm
+                          title={en ? "Delete permanently?" : "永久删除此版本？"}
+                          onConfirm={() => change("DELETE")}
+                        >
+                          <Button disabled={current} danger>
+                            {en ? "Delete" : "删除"}
+                          </Button>
+                        </Popconfirm>
+                      </Space>
+                    </>
+                  ),
+                };
+              })}
+            />
+            {versions.length % 20 === 0 && versions.at(-1)!.version > 1 && (
+              <Button
+                onClick={() =>
+                  void request<SavedScript[]>(
+                    "/scripts/" + versions[0].id + "/versions?before=" + versions.at(-1)!.version,
+                  )
+                    .then((next) =>
+                      next.length
+                        ? setVersions([...versions, ...next])
+                        : void message.info(en ? "No more versions" : "没有更多版本"),
+                    )
+                    .catch(notify)
+                }
+              >
+                {en ? "Older" : "更早版本"}
+              </Button>
+            )}
+          </Card>
+        )}
         <Typography.Title level={5}>{en ? "Maintenance templates" : "运维模板"}</Typography.Title>
-        {scriptTemplates.map(({ label, sql: text }) => <Button key={label[0]}
-          onClick={() => { addSheet(text.replaceAll("polaris", catalogName), label[en ? 0 : 1]); setLibrary(false); }}>{label[en ? 0 : 1]}</Button>)}
+        {scriptTemplates.map(({ label, sql: text }) => (
+          <Button
+            key={label[0]}
+            onClick={() => {
+              addSheet(text.replaceAll("polaris", catalogName), label[en ? 0 : 1]);
+              setLibrary(false);
+            }}
+          >
+            {label[en ? 0 : 1]}
+          </Button>
+        ))}
       </Space>
     </Drawer>
     <Modal open={!!confirmation} title={en ? "Confirm SQL operations" : "确认 SQL 操作"}
@@ -593,30 +1088,105 @@ function SqlWorkbench({ draftKey }: { draftKey: string }) {
       <SqlCatalog key={catalogName} en={en} catalogName={catalogName} width={catalogWidth} resize={setCatalogWidth} changed={changed} onInsert={insertGenerated}
         onCatalogItems={setCatalogItems} onColumns={setCatalogColumns} />
       <div className="sql-main">
-        <Card size="small" title={en ? "Spark SQL" : "Spark SQL 查询"}
-          extra={<Button size="small" onClick={() => setLibrary(true)}>{en ? "Scripts" : "脚本"}</Button>}>
+        <Card
+          size="small"
+          title={en ? "Spark SQL" : "Spark SQL 查询"}
+          extra={
+            <Space>
+              <Popconfirm
+                title={
+                  en
+                    ? "Clear this session’s namespace and temporary views?"
+                    : "清除当前工作表的命名空间和临时视图？"
+                }
+                onConfirm={async () => {
+                  try {
+                    await request("/worksheets/" + worksheet.id, jsonBody("DELETE", {}));
+                    setSheets((current) =>
+                      current.map((sheet) =>
+                        sheet.id === worksheet.id ? { ...sheet, revision: undefined } : sheet,
+                      ),
+                    );
+                    message.success(en ? "Session reset" : "会话已重置");
+                  } catch (e) {
+                    notify(e);
+                  }
+                }}
+              >
+                <Button size="small" disabled={active(query) || loading}>
+                  {en ? "Reset session" : "重置会话"}
+                </Button>
+              </Popconfirm>
+              <Button size="small" onClick={() => setLibrary(true)}>
+                {en ? "Scripts" : "脚本"}
+              </Button>
+            </Space>
+          }
+        >
           <Space direction="vertical" className="sql-full-width">
-             {draftFailure&&<Alert type="warning" message={en?"Draft could not be saved in this browser. Save the script before leaving.":"浏览器无法保存草稿，请在离开前保存脚本。"}/>}
- <Tabs className="sql-worksheet-tabs"  size="small" type="editable-card" activeKey={worksheet.id}
-              onChange={setSheetId} items={sheets.map((sheet) => ({ key: sheet.id, label: sheet.name, closable: sheets.length > 1 }))}
+            {draftFailure && (
+              <Alert
+                type="warning"
+                message={
+                  en
+                    ? "Draft could not be saved in this browser. Save the script before leaving."
+                    : "浏览器无法保存草稿，请在离开前保存脚本。"
+                }
+              />
+            )}
+            <Tabs
+              className="sql-worksheet-tabs"
+              size="small"
+              type="editable-card"
+              activeKey={worksheet.id}
+              onChange={setSheetId}
+              items={sheets.map((sheet) => ({ key: sheet.id, label: sheet.name, closable: sheets.length > 1 }))}
               onEdit={(target, action) => {
                 if (action === "add") addSheet();
                 else if (typeof target === "string" && sheets.length > 1) {
-                  const discard=()=>{const remaining = sheets.filter((sheet) => sheet.id !== target);
-                  setSheets(remaining);
-                  if (sheetId === target) setSheetId(remaining[0].id);}
- const sheet=sheets.find(x=>x.id===target);
- if(sheet?.sql.trim())modal.confirm({title:en?"Close this worksheet and discard its draft?":"关闭工作表并丢弃草稿？",onOk:discard});
- else discard();
+                  const discard = () => {
+                    void request("/worksheets/" + target, jsonBody("DELETE", {})).catch(notify);
+                    const remaining = sheets.filter((sheet) => sheet.id !== target);
+                    setSheets(remaining);
+                    if (sheetId === target) setSheetId(remaining[0].id);
+                  };
+                  const sheet = sheets.find((x) => x.id === target);
+                  if (sheet?.sql.trim())
+                    modal.confirm({
+                      title: en ? "Close this worksheet and discard its draft?" : "关闭工作表并丢弃草稿？",
+                      onOk: discard,
+                    });
+                  else discard();
                 }
-              }} />
+              }}
+            />
             <Suspense fallback={<div className="sql-editor" aria-busy="true" />}>
-              <SqlEditor key={worksheet.id} ref={editor} value={sql} onChange={setSql} onRun={() => void submit()} catalogName={catalogName}
-                completions={[...catalogItems.map((item) => quoteRelation(item.name)), ...catalogColumns]} />
+              <SqlEditor
+                key={worksheet.id}
+                ref={editor}
+                value={sql}
+                onChange={setSql}
+                onRun={() => void submit()}
+                catalogName={catalogName}
+                completions={[...catalogItems.map((item) => quoteRelation(item.name)), ...catalogColumns]}
+              />
             </Suspense>
             <Space>
-              <Button type="primary" disabled={!sql.trim() || active(query)||!!(queryID&&!query&&!pollError)} loading={loading} onClick={() => void submit()}>{en ? "Run query" : "运行查询"}</Button>
-              {query && active(query) && <Button onClick={() => void request(`/queries/${query.id}/cancel`, jsonBody("POST", {})).catch(notify)}>{en ? "Cancel query" : "取消查询"}</Button>}
+              <Button
+                type="primary"
+                disabled={!sql.trim() || active(query) || !!(queryID && !query && !pollError)}
+                loading={loading}
+                onClick={() => void submit()}
+              >
+                {en ? "Run query" : "运行查询"}
+              </Button>
+              {query && active(query) && (
+                <Button
+                  onClick={() => void request(`/queries/${query.id}/cancel`, jsonBody("POST", {})).catch(notify)}
+                >
+                  {en ? "Cancel query" : "取消查询"}
+                </Button>
+              )}
             </Space>
           </Space>
         </Card>

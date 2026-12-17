@@ -37,7 +37,13 @@ spec:
 `;
 }
 
-interface PreparedLocationState { manifest?: string; namespace?: string; source?: string; mode?: 'clone' | 'retry' }
+interface PreparedLocationState {
+  mainFile?: string;
+  manifest?: string;
+  namespace?: string;
+  source?: string;
+  mode?: "clone" | "retry";
+}
 
 export function SubmitApplicationPage() {
   const { t } = useI18n();
@@ -50,7 +56,23 @@ export function SubmitApplicationPage() {
   const namespaces = session?.namespaces?.length ? configuredNamespaces.filter((value) => session.namespaces.includes(value)) : configuredNamespaces;
   const initialNamespace = prepared.namespace && namespaces.includes(prepared.namespace) ? prepared.namespace : (namespaces[0] ?? 'spark');
   const [namespace, setNamespace] = useState(initialNamespace);
-  const [manifest, setManifest] = useState(() => prepared.manifest ?? exampleManifest(initialNamespace));
+  const [manifest, setManifest] = useState(() => {
+    if (prepared.manifest) return prepared.manifest;
+    const base = exampleManifest(initialNamespace);
+    const file = prepared.mainFile;
+    if (!file) return base;
+    const draft = base
+      .replace("spark-pi-example", "storage-job")
+      .replace(
+        /mainApplicationFile:.+/,
+        () => "mainApplicationFile: " + JSON.stringify(file),
+      );
+    return /\.py$/i.test(file)
+      ? draft
+          .replace("type: Scala", "type: Python")
+          .replace(/  mainClass:.+\n/, "")
+      : draft.replace("org.apache.spark.examples.SparkPi", "com.example.Main");
+  });
   const [submitting, setSubmitting] = useState(false);
   const [validating, setValidating] = useState(false);
   const [preview, setPreview] = useState<ManifestPreview>();

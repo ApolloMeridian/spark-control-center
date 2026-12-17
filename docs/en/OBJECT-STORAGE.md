@@ -1,20 +1,47 @@
-# Object storage plugin (1.6.0)
+# Object storage plugin
 
 An optional, independently deployed stateless service, not an embedded MinIO Console. It is disabled by default, creates no plugin resources when disabled and requires no storage credentials.
+
+## Data preview and development actions
+
+Open a Parquet, Avro or ORC file with `read` permission. The plugin reads the selected object version into a time-limited decoder. Each replica handles one preview at a time, for files up to 16 MiB. Samples show at most 50 rows and 64 columns. Values are abbreviated for inspection. Highly compressed or complex files may exceed the decoder budget.
+
+Choose a column, enter one value per line and select **Search entire file** or press `Ctrl+Enter`. Matching defaults to exact, case-sensitive cell text. You can also choose a case-insensitive substring match. Leading and trailing whitespace, empty lines and duplicate entries are removed. Enter up to 20 values of at most 256 characters each. Selecting a known column reduces comparison work.
+
+- The scan checks full values. **All columns** includes columns outside the displayed sample. The count for each value includes every matching row, with each row counted once in the combined total. Search for nulls as `NULL`, booleans as `true` or `false`, and binary values as lowercase hexadecimal.
+- The first 50 matching rows in file order show the one-based row number and first matching column. Row data has a 384 KiB output budget. Counts continue to the end of the file after the display limit is reached.
+- Each explicit search rereads the previewed object version once for all values. One preview or search can run per replica. The decoder paces batch processing and has a six-second CPU budget per request and the request has a 25-second deadline. Timeouts, decoding failures and object changes leave matches unknown. Reset restores the original sample without another read.
+
+### Wide tables and decoder errors
+
+Parquet and ORC decode up to eight top-level columns at a time. Preview projects only the first 64 columns. Single-column searches scan the selected column first, then retrieve display columns for up to 50 matches from the same in-memory input. All-column searches merge matches within each Parquet row group or ORC stripe, counting a key only once per row across groups. Avro continues to read individual records.
+
+`objectStorage.limits.previewDecodeMemoryMiB` defaults to `72` and accepts integers from `32` to `384`. After loading the libraries, the decoder sets a fixed virtual address space limit that reserves 16 MiB for input plus the configured decoding budget, capped at 768 MiB overall. If large dictionaries, wide individual columns or nested fields still trigger `preview_memory_limit`, check headroom for the plugin, concurrent transfers and decoder libraries before trying `128`.
+
+Upgrade the storage image and Chart together using the existing values. Each Pod runs `object-storage` and `preview-decoder` from the same image. The decoder starts once and handles requests serially over a private Unix socket. It has no storage or database credential mounts and no TCP listener. It requests an additional 10m CPU and 64 MiB memory, with a one-core limit and a memory limit of 184 MiB plus the decoding budget (256 MiB by default). Updating only the image on an older Chart retains the per-request subprocess mode.
+
+```bash
+kubectl -n spark-console logs -l app.kubernetes.io/component=object-storage -c preview-decoder --tail=10
+kubectl -n spark-console logs -l app.kubernetes.io/component=object-storage -c object-storage --since=30m | grep 'object preview failed'
+```
+
+Failure logs include a code, format, file size, decoder budget, exit code and timing. Object paths, search values and file contents are omitted. `preview_cpu_limit` indicates the CPU budget was exhausted, `preview_timeout` indicates the request deadline elapsed, and `preview_incomplete` indicates an early end of input. Compare `source_bytes_read` with `size_bytes` to check whether the object stream ended early. `preview_read_failed` indicates a storage read error. `preview_decoder_unavailable` indicates a decoder startup or initialization failure. For `stage=connect` check the decoder logs and shared volume. The legacy mode reports `stage=start` when a subprocess cannot start. Check `errno` for the OS error number and `signal` for signal termination. In legacy mode exit code 24 indicates resource limit setup failed and 25 indicates a missing decoder dependency. CPU throttling and memory limits still apply when the runtime denies priority changes. The decoder respects stricter inherited limits. Check encoding, column types and file integrity for `preview_unsupported` or `preview_invalid_file`.
+
+Use the file action menu to open a `.sql` draft, import SparkApplication YAML, or create a PySpark or JAR job draft. Inspect the image, service account, main class and storage credentials before submitting. The console does not copy storage credentials to Spark or execute files automatically.
 
 ## Build and deploy
 
 ```bash
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.6.0 .
+docker build -t spark-control-center:1.8.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
 helm package charts/spark-control-center
 
 # First deployment only: export the production template; preserve existing environment values.
-helm show values ./spark-control-center-1.6.0.tgz > values-production.local.yaml
+helm show values ./spark-control-center-1.8.0.tgz > values-production.local.yaml
 # Adapt images, endpoints, bucket, authentication, database and bootstrap grants in that file.
 # Tag and push all three images to your own registry if needed.
-helm upgrade --install spark-console ./spark-control-center-1.6.0.tgz \
+helm upgrade --install spark-console ./spark-control-center-1.8.0.tgz \
   --namespace spark-console --create-namespace \
   -f values-production.local.yaml
 ```
@@ -114,7 +141,7 @@ npm install
 npm test
 npm run build
 node scripts/object-storage-local-test.mjs
-QA_VERSION=1.6.0 node scripts/container-object-storage-smoke.mjs
+QA_VERSION=1.8.0 node scripts/container-object-storage-smoke.mjs
 node scripts/object-storage-helm-test.mjs
 ```
 

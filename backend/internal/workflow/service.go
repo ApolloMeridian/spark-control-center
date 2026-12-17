@@ -346,46 +346,58 @@ func (s *Service) prepare(ctx context.Context, user domain.User, x *domain.Workf
 		if !strategy(n.Strategy) || n.Retries < 0 || n.Retries > 10 || n.TimeoutMinutes < 0 || n.TimeoutMinutes > 525600 {
 			return invalid("invalid task strategy, retries or timeout")
 		}
-		if n.TemplateID != "" {
-			defaults := map[string]string{}
-			for _, p := range n.Parameters {
-				defaults[p.Name] = p.Default
+		if n.Kind == "sql" {
+			if !s.cfg.SQLEnabled || !user.Can("sqlQuery") {
+				return localauth.ErrForbidden
 			}
-			t, err := s.store.GetTemplate(ctx, n.TemplateID)
-			if err != nil {
-				return err
+			if n.TemplateID != "" || n.TemplateVersion != 0 {
+				return invalid("SQL tasks cannot use SparkApplication templates")
 			}
-			if t.Disabled || t.Namespace != n.Namespace {
-				return invalid("template disabled or namespace mismatch")
-			}
-			if n.TemplateVersion == 0 {
-				n.TemplateVersion = t.Version
-			}
-			found := false
-			for _, v := range t.Versions {
-				if v.Version == n.TemplateVersion {
-					n.Manifest = v.Manifest
-					n.Parameters = v.Parameters
-					for j := range n.Parameters {
-						if value, ok := defaults[n.Parameters[j].Name]; ok {
-							n.Parameters[j].Default = value
+			n.NameSuffix = nil
+		} else if n.Kind == "" || n.Kind == "spark" {
+			if n.TemplateID != "" {
+				defaults := map[string]string{}
+				for _, p := range n.Parameters {
+					defaults[p.Name] = p.Default
+				}
+				t, err := s.store.GetTemplate(ctx, n.TemplateID)
+				if err != nil {
+					return err
+				}
+				if t.Disabled || t.Namespace != n.Namespace {
+					return invalid("template disabled or namespace mismatch")
+				}
+				if n.TemplateVersion == 0 {
+					n.TemplateVersion = t.Version
+				}
+				found := false
+				for _, v := range t.Versions {
+					if v.Version == n.TemplateVersion {
+						n.Manifest = v.Manifest
+						n.Parameters = v.Parameters
+						for j := range n.Parameters {
+							if value, ok := defaults[n.Parameters[j].Name]; ok {
+								n.Parameters[j].Default = value
+							}
 						}
+						found = true
+						break
 					}
-					found = true
-					break
+				}
+				if !found {
+					return missing()
 				}
 			}
-			if !found {
-				return missing()
+			manifest, err := service.NormalizeManifest(n.Manifest, n.Namespace)
+			if err != nil {
+				return invalid(err.Error())
 			}
-		}
-		manifest, err := service.NormalizeManifest(n.Manifest, n.Namespace)
-		if err != nil {
-			return invalid(err.Error())
-		}
-		n.Manifest = manifest
-		if err := service.ValidateWorkflowTemplate(n.Manifest, n.Namespace, n.Parameters); err != nil {
-			return err
+			n.Manifest = manifest
+			if err := service.ValidateWorkflowTemplate(n.Manifest, n.Namespace, n.Parameters); err != nil {
+				return err
+			}
+		} else {
+			return invalid("unsupported workflow task kind")
 		}
 		if n.DependsOn == nil {
 			n.DependsOn = []string{}

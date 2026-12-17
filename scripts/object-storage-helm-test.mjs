@@ -246,6 +246,16 @@ for (const provider of ["s3", "gke", "wif"]) {
   docs.forEach((x) => assertAnnotationStrings(x));
   const deployment = docs.find((x) => isPlugin(x) && x.kind === "Deployment");
   assert(deployment);
+  const [storage, decoder] = deployment.spec.template.spec.containers;
+  assert.equal(decoder.name, "preview-decoder");
+  assert.equal(decoder.image, storage.image);
+  assert.equal(decoder.command.at(-1), "serve");
+  assert.equal(decoder.securityContext.runAsUser, storage.securityContext.runAsUser);
+  assert.equal(decoder.securityContext.readOnlyRootFilesystem, true);
+  assert.equal(decoder.resources.limits.memory, "256Mi");
+  assert.equal(storage.env.find(x => x.name === "STORAGE_PREVIEW_MODE").value, "socket");
+  assert.equal(decoder.env.some(x => x.valueFrom), false);
+  assert.deepEqual(decoder.volumeMounts.map(x => x.name), ["preview-socket"]);
   assert.equal(
     deployment.spec.template.spec.automountServiceAccountToken,
     false,
@@ -289,6 +299,7 @@ const configurable = manifests(
   ...s3,
   "--set",
   "objectStorage.limits.textMaxBytes=2097152",
+  "--set", "objectStorage.limits.previewDecodeMemoryMiB=128",
 );
 const configured = JSON.parse(
   configurable.find((x) => isPlugin(x) && x.kind === "ConfigMap").data[
@@ -296,6 +307,7 @@ const configured = JSON.parse(
   ],
 );
 assert.equal(configured.textMaxBytes, 2097152);
+assert.equal(configured.previewDecodeMemoryMiB, 128);
 assert(!Object.hasOwn(configured, "downloadAudit"));
 const sqlFlags = [...s3, "-f", `${chart}/examples/values-sql-minio.yaml`];
 const sqlDocs = manifests(...sqlFlags);
@@ -362,6 +374,8 @@ for (const flags of [
   ["--set", "objectStorage.connections[0].gcs.authMode=gkeWif"],
   ["--set", "objectStorage.limits.textMaxBytes=8388609"],
   ["--set", "objectStorage.limits.textMaxBytes=1023"],
+  ["--set", "objectStorage.limits.previewDecodeMemoryMiB=31"],
+  ["--set", "objectStorage.limits.previewDecodeMemoryMiB=385"],
   ["--set", "backend.enabled=false"],
   ["--set", "runtimeConfig.dataMode=mock"],
 ]) {

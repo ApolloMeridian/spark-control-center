@@ -15,6 +15,10 @@ import {
   Tag,
   Typography,
 } from "antd";
+import { sqlRequest } from "./SqlCatalog";
+import { useAuth } from "../auth";
+import { runtimeConfig } from "../runtimeConfig";
+import { hasPermission } from "../permissions";
 import { useState } from "react";
 import { WorkflowGraph } from "./WorkflowGraph";
 export { WorkflowGraph } from "./WorkflowGraph";
@@ -48,6 +52,13 @@ export function WorkflowEditor({
   namespaces: string[];
   en: boolean;
 }) {
+  const { session } = useAuth();
+  const canSQL =
+    runtimeConfig.features.sql && hasPermission(session, "sqlQuery");
+  const [scripts, setScripts] = useState<
+    { id: string; name: string; sql: string; version: number }[]
+  >([]);
+  const [unavailable, setUnavailable] = useState(false);
   const [selected, setSelected] = useState(value.nodes[0]?.id);
   const node = value.nodes.find((n) => n.id === selected);
   const updateNode = (change: Partial<WorkflowNode>) =>
@@ -252,23 +263,25 @@ export function WorkflowEditor({
             />
           </Form.Item>
           <Row gutter={16}>
-            <Col xs={12} md={8}>
-              <Form.Item
-                label={
-                  en ? "Unique application name suffix" : "作业名称唯一后缀"
-                }
-                extra={
-                  en
-                    ? "Time + instance ID + attempt. Off: CREATE conflicts fail, never overwrite."
-                    : "时间 + 实例标识 + 尝试号。关闭时，同名 CREATE 冲突将失败，不会覆盖。"
-                }
-              >
-                <Switch
-                  checked={node.nameSuffix !== false}
-                  onChange={(nameSuffix) => updateNode({ nameSuffix })}
-                />
-              </Form.Item>
-            </Col>
+            {node.kind !== "sql" && (
+              <Col xs={12} md={8}>
+                <Form.Item
+                  label={
+                    en ? "Unique application name suffix" : "作业名称唯一后缀"
+                  }
+                  extra={
+                    en
+                      ? "Time + instance ID + attempt. Off: CREATE conflicts fail, never overwrite."
+                      : "时间 + 实例标识 + 尝试号。关闭时，同名 CREATE 冲突将失败，不会覆盖。"
+                  }
+                >
+                  <Switch
+                    checked={node.nameSuffix !== false}
+                    onChange={(nameSuffix) => updateNode({ nameSuffix })}
+                  />
+                </Form.Item>
+              </Col>
+            )}
             <Col xs={12} md={8}>
               <Form.Item label={en ? "Retries" : "重试次数"}>
                 <InputNumber
@@ -291,50 +304,146 @@ export function WorkflowEditor({
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item
-            label={en ? "Source template (optional)" : "来源模板（可选）"}
-            extra={
-              en
-                ? "Saved workflows freeze the selected template version. Clear to edit independent YAML."
-                : "保存工作流时冻结选中的模板版本；清空后可编辑独立 YAML。"
-            }
-          >
-            <Select
-              allowClear
-              value={node.templateId || undefined}
-              options={templates
-                .filter((t) => t.namespace === node.namespace && !t.disabled)
-                .map((t) => ({
-                  value: t.id,
-                  label: `${t.name} · v${t.version}`,
-                }))}
-              onChange={(templateId) => {
-                const t = templates.find((t) => t.id === templateId);
-                updateNode({
-                  templateId: templateId || "",
-                  values: {},
-                  templateVersion: t?.version,
-                  ...(t
-                    ? { manifest: t.manifest, parameters: t.parameters }
-                    : {}),
-                });
-              }}
-            />
-          </Form.Item>
-          {node.templateId && (
-            <Form.Item label={en ? "Template version" : "模板版本"}>
-              <InputNumber
-                min={1}
-                value={node.templateVersion}
-                onChange={(v) => updateNode({ templateVersion: v || 1 })}
+          {(canSQL || node.kind === "sql") && (
+            <Form.Item label={en ? "Task type" : "任务类型"}>
+              <Select
+                disabled={!canSQL}
+                value={node.kind || "spark"}
+                options={[
+                  { value: "spark", label: "SparkApplication" },
+                  { value: "sql", label: "Spark SQL" },
+                ]}
+                onChange={(kind) =>
+                  updateNode({
+                    kind,
+                    templateId: "",
+                    templateVersion: undefined,
+                    manifest:
+                      kind === "sql"
+                        ? "SELECT 1"
+                        : newNode(node.namespace, 0).manifest,
+                    values: {},
+                    parameters: [],
+                  })
+                }
               />
             </Form.Item>
+          )}
+          {node.kind === "sql" ? (
+            <>
+              <Form.Item
+                label={
+                  en ? "Copy saved SQL into task" : "从脚本库复制 SQL 到节点"
+                }
+                extra={
+                  en
+                    ? "Copies the current version. Later script edits will not affect this node."
+                    : "复制脚本的当前版本，后续脚本变更不会影响此节点。"
+                }
+              >
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  disabled={!canSQL}
+                  value={null}
+                  onOpenChange={(open) => {
+                    if (open)
+                      void sqlRequest<typeof scripts>("/scripts")
+                        .then((x) => {
+                          setScripts(x);
+                          setUnavailable(false);
+                        })
+                        .catch(() => {
+                          setUnavailable(true);
+                          setScripts([]);
+                        });
+                  }}
+                  notFoundContent={
+                    unavailable
+                      ? en
+                        ? "Scripts unavailable"
+                        : "脚本库暂不可用"
+                      : undefined
+                  }
+                  placeholder={
+                    en ? "Select a saved script" : "选择已保存的脚本"
+                  }
+                  options={scripts.map((s) => ({
+                    value: s.id,
+                    label: s.name + " · v" + s.version,
+                  }))}
+                  onChange={(id) => {
+                    const v = scripts.find((x) => x.id === id);
+                    if (v) updateNode({ manifest: v.sql });
+                  }}
+                />
+              </Form.Item>
+              <Alert
+                type="info"
+                showIcon
+                message={
+                  en
+                    ? "Runs as the triggering user. Statements requiring interactive confirmation are blocked."
+                    : "以执行发起人身份运行。需要交互确认的语句将被拦截。"
+                }
+                description={
+                  en
+                    ? "After editing, save the schedule again to authorize this version."
+                    : "修改工作流后，请重新保存定时计划以确认新版本。"
+                }
+              />
+            </>
+          ) : (
+            <>
+              <Form.Item
+                label={en ? "Source template (optional)" : "来源模板（可选）"}
+                extra={
+                  en
+                    ? "Saved workflows freeze the selected template version. Clear to edit independent YAML."
+                    : "保存工作流时冻结选中的模板版本；清空后可编辑独立 YAML。"
+                }
+              >
+                <Select
+                  allowClear
+                  value={node.templateId || undefined}
+                  options={templates
+                    .filter(
+                      (t) => t.namespace === node.namespace && !t.disabled,
+                    )
+                    .map((t) => ({
+                      value: t.id,
+                      label: `${t.name} · v${t.version}`,
+                    }))}
+                  onChange={(templateId) => {
+                    const t = templates.find((t) => t.id === templateId);
+                    updateNode({
+                      templateId: templateId || "",
+                      values: {},
+                      templateVersion: t?.version,
+                      ...(t
+                        ? { manifest: t.manifest, parameters: t.parameters }
+                        : {}),
+                    });
+                  }}
+                />
+              </Form.Item>
+              {node.templateId && (
+                <Form.Item label={en ? "Template version" : "模板版本"}>
+                  <InputNumber
+                    min={1}
+                    value={node.templateVersion}
+                    onChange={(v) => updateNode({ templateVersion: v || 1 })}
+                  />
+                </Form.Item>
+              )}
+            </>
           )}
           <Tabs
             items={[
               {
                 key: "yaml",
-                label: "SparkApplication YAML",
+                label:
+                  node.kind === "sql" ? "Spark SQL" : "SparkApplication YAML",
                 children: (
                   <Input.TextArea
                     className="yaml-editor"

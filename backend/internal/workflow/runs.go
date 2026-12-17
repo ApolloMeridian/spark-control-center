@@ -90,6 +90,7 @@ func (s *Service) SaveSchedule(ctx context.Context, user domain.User, x domain.W
 		}
 	}
 	x.NextRunAt = stamp(next)
+	x.SQLVersion = 0
 	err = s.transaction(ctx, func(tx pgx.Tx) error {
 		flow, e := readWorkflow(ctx, tx, user, x.ProjectID, x.WorkflowID)
 		if e != nil {
@@ -99,6 +100,12 @@ func (s *Service) SaveSchedule(ctx context.Context, user domain.User, x domain.W
 			if e := s.namespace(user, n.Namespace); e != nil {
 				return e
 			}
+		}
+		if hasSQL(flow) {
+			if !user.Can("sqlQuery") || !s.cfg.SQLEnabled {
+				return invalid("SQL access required")
+			}
+			x.SQLVersion = flow.Version
 		}
 		if x.ID == "" {
 			x.ID = id("schedule")
@@ -164,6 +171,16 @@ func (s *Service) DryRun(ctx context.Context, user domain.User, project, key str
 		manifest, _, e := RenderNode(n, at, flow.TimeZone, "preview-12345678", 1)
 		if e != nil {
 			return nil, invalid(e.Error())
+		}
+		if n.Kind == "sql" {
+			if !user.Can("sqlQuery") || !s.cfg.SQLEnabled {
+				return nil, invalid("SQL access required")
+			}
+			if _, err := s.sqlRPC(ctx, user.ID, tenant(user), "/v1/queries", map[string]any{"requestId": taskRequestID("preview", 1), "sql": manifest, "validateOnly": true}); err != nil {
+				return nil, invalid(err.Error())
+			}
+			result = append(result, domain.ManifestPreview{Namespace: n.Namespace, Name: n.Name, OriginalYAML: manifest, ServerYAML: manifest, DryRunAccepted: true, Warnings: []string{"SQL planning only. Object permissions are verified again at execution."}})
+			continue
 		}
 		preview, e := s.apps.DryRunApplication(ctx, n.Namespace, manifest, user.Username)
 		if e != nil {
@@ -258,6 +275,9 @@ func (s *Service) Backfill(ctx context.Context, user domain.User, project, key, 
 				return e
 			}
 		}
+		if hasSQL(flow) && (!s.cfg.SQLEnabled || !user.Can("sqlQuery")) {
+			return invalid("SQL access required")
+		}
 		if !confirm {
 			return nil
 		}
@@ -294,7 +314,10 @@ func (s *Service) createRun(ctx context.Context, tx pgx.Tx, user domain.User, fl
 	instanceStamp := strings.ReplaceAll(time.Now().UTC().Format("20060102150405.000"), ".", "")
 	run.Name = flow.Name + "-" + instanceStamp + "-" + run.ID[len(run.ID)-8:]
 	for _, n := range flow.Nodes {
-		task := domain.TaskRun{ID: id("task"), RunID: run.ID, ProjectID: run.ProjectID, NodeID: n.ID, Namespace: n.Namespace, Status: "queued", Attempt: 1}
+		if n.Kind == "sql" && (!s.cfg.SQLEnabled || !user.Can("sqlQuery")) {
+			return run, invalid("SQL access required")
+		}
+		task := domain.TaskRun{Kind: n.Kind, ID: id("task"), RunID: run.ID, ProjectID: run.ProjectID, NodeID: n.ID, Namespace: n.Namespace, Status: "queued", Attempt: 1}
 		task.Name = n.Name + "-" + instanceStamp + "-" + task.ID[len(task.ID)-8:]
 		manifest, name, err := RenderNode(n, at, flow.TimeZone, task.ID, task.Attempt)
 		if err != nil {
@@ -470,6 +493,7 @@ func (s *Service) RunAction(ctx context.Context, user domain.User, project, key,
 							if err != nil {
 								return err
 							}
+							t.QueryID = ""
 							t.Manifest = manifest
 							t.ApplicationName = name
 						}

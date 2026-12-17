@@ -180,12 +180,12 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 	if err != nil {
 		return false, failedDuring("planning", err)
 	}
-	p, session, closeSession, err := s.openEngineSession(ctx, parent)
+	p, session, closeSession, err := s.openEngineSession(ctx, &parent)
 	if err != nil {
 		return false, failedDuring("session", err)
 	}
 	defer closeSession()
-	scope := planningContext{tempViews: map[string][]objectAccess{}}
+	scope := parent.sheet.scope()
 	for index, sql := range statements {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -211,7 +211,7 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 			ids = []string{}
 		}
 		names, write := plan.resources()
-		job := work{q: query{
+		job := work{sheet: parent.sheet, q: query{
 			Plan: &plan, Catalog: parent.q.Catalog, Tables: names, Write: write, Ordinal: index + 1,
 		}, SQL: sql, UUIDs: ids, x: parent.x, Policy: parent.Policy}
 		err = s.db.QueryRow(ctx, `INSERT INTO console_sql_queries(id,tenant,user_id,actor_name,statement,fingerprint,request_key,
@@ -238,6 +238,12 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 				stepErr = executionError(ctx, stepErr)
 			}
 		}
+		if stepErr == nil {
+			scope.apply(plan)
+			if index == len(statements)-1 {
+				stepErr = parent.sheet.persist(ctx, s, parent, scope)
+			}
+		}
 		finished, err := s.finishStep(parent, job, output, stepErr, index == len(statements)-1)
 		if err != nil {
 			return false, err
@@ -245,7 +251,6 @@ func (s *Server) executeScript(ctx context.Context, parent work) (bool, error) {
 		if finished {
 			return true, nil
 		}
-		scope.apply(plan)
 	}
 	return false, nil
 }
@@ -270,7 +275,7 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 		message=CASE WHEN parent.cancel_requested THEN 'SQL statement cancelled' ELSE $8 END,operation=$10,
 		finished_at=now(),duration_ms=(extract(epoch FROM now()-step.started_at)*1000)::bigint,
 		error_class=CASE WHEN parent.cancel_requested THEN '' ELSE $11 END,
-		error_summary=CASE WHEN parent.cancel_requested THEN 'SQL statement cancelled' ELSE $12 END,driver_log=$13,
+		error_summary=CASE WHEN parent.cancel_requested THEN 'SQL statement cancelled' ELSE $12 END,driver_log=$13,phase_times=$14,
 		expires_at=CASE WHEN $3='succeeded' AND NOT parent.cancel_requested AND $4::jsonb<>'null'::jsonb
 			THEN now()+make_interval(secs=>$9) END,
 		cleanup_after=CASE WHEN $3<>'succeeded' OR parent.cancel_requested THEN now()+interval '30 seconds'
@@ -279,7 +284,7 @@ func (s *Server) finishStep(parent work, step work, output query, failure error,
 			AND step.state='running' AND parent.state='running' AND parent.worker_deadline>now()
 		RETURNING step.state,step.duration_ms`, step.q.ID, parent.q.ID,
 		state, columns, output.Rows, output.Pages, output.Truncated, message, s.cfg.Retention.Seconds(), output.Operation,
-		output.ErrorClass, output.ErrorSummary, output.DriverLog).Scan(&state, &duration)
+		output.ErrorClass, output.ErrorSummary, output.DriverLog, output.Times).Scan(&state, &duration)
 	if state == "cancelled" {
 		result = "FAILED"
 		failure = failedDuring("cancelled", errors.New("SQL run cancelled"))

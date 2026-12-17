@@ -67,6 +67,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /v1/connections", s.connections)
 	api.HandleFunc("GET /v1/objects", s.list)
 	api.HandleFunc("GET /v1/download", s.download)
+	api.HandleFunc("GET /v1/preview", s.preview)
+	api.HandleFunc("POST /v1/preview", s.preview)
 	api.HandleFunc("GET /v1/text", s.text)
 	api.HandleFunc("PUT /v1/text", s.saveText)
 	api.HandleFunc("POST /v1/text", s.saveText)

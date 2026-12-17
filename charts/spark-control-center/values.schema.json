@@ -132,6 +132,11 @@
             "transferTimeoutSeconds"
           ],
           "properties": {
+            "previewDecodeMemoryMiB": {
+              "type": "integer",
+              "minimum": 32,
+              "maximum": 384
+            },
             "textMaxBytes": {
               "type": "integer",
               "minimum": 1024,

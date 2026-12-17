@@ -16,6 +16,7 @@ import {
 import {
   Alert,
   App,
+  Dropdown,
   Breadcrumb,
   Button,
   Card,
@@ -45,6 +46,11 @@ import {
   useRef,
   useState,
 } from "react";
+import { FilePreview } from "../components/FilePreview";
+import { MoreOutlined } from "@ant-design/icons";
+import { useNavigate } from "react-router-dom";
+import { hasPermission } from "../permissions";
+import { runtimeConfig } from "../runtimeConfig";
 import { useAuth } from "../auth";
 import { useI18n } from "../i18n";
 import { PageHeader } from "../components/PageHeader";
@@ -74,6 +80,50 @@ import {
 } from "../storageFolders";
 
 const errors: Record<string, [string, string]> = {
+  preview_busy: [
+    "正在预览其他文件，请稍后重试",
+    "Another preview is in progress. Retry shortly.",
+  ],
+  preview_size_limit: [
+    "仅可预览非空且不超过 16 MiB 的数据文件",
+    "Preview requires a nonempty file of at most 16 MiB",
+  ],
+  preview_memory_limit: [
+    "文件解码超出内存预算。请下载查看，或联系管理员检查 previewDecodeMemoryMiB。",
+    "Decoder memory limit reached. Download the file or ask an administrator to check previewDecodeMemoryMiB.",
+  ],
+  preview_cpu_limit: [
+    "解码已达到 CPU 时间上限，请缩小搜索范围或下载文件。",
+    "Decoder CPU time limit reached. Narrow the search or download the file.",
+  ],
+  preview_timeout: [
+    "读取或解码超时，请稍后重试。",
+    "Reading or decoding timed out. Try again later.",
+  ],
+  preview_incomplete: [
+    "文件读取不完整，请刷新后重试。",
+    "File read was incomplete. Refresh and retry.",
+  ],
+  preview_read_failed: [
+    "读取对象时连接中断或存储服务返回错误，请稍后重试。",
+    "Storage returned an error while reading the object. Try again later.",
+  ],
+  preview_decoder_unavailable: [
+    "预览解码器无法启动，请联系管理员检查对象存储插件日志。",
+    "The preview decoder could not start. Ask an administrator to check the object storage plugin logs.",
+  ],
+  preview_unsupported: [
+    "暂不支持文件中的编码或列类型。",
+    "This encoding or column type is not supported.",
+  ],
+  preview_invalid_file: [
+    "无法解析文件结构或数据，请检查格式和文件完整性。",
+    "Invalid file structure or data. Check the format and file integrity.",
+  ],
+  preview_decode_failed: [
+    "解码器运行失败，请查看对象存储插件日志。",
+    "Decoder failed. Check the object storage plugin logs.",
+  ],
   text_too_large: [
     "文件超过编辑大小上限，不能保存",
     "File exceeds the editable size limit; cannot save",
@@ -126,6 +176,85 @@ export default function ObjectStoragePage() {
   const en = locale === "en-US";
   const {message,modal}=App.useApp();
   const service = storageService(session);
+  const route = useNavigate();
+  const [sample, setSample] = useState<StorageTarget>();
+  const isData = (name: string) => /\.(parquet|orc|avro)$/i.test(name);
+  const openData = (o: StorageObject) => {
+    if (o.size > 16777216 || !o.size) {
+      message.warning(errors.preview_size_limit[en ? 1 : 0]);
+      return;
+    }
+    setSample(target(o.key));
+  };
+  const linkedActions = (o: StorageObject) => {
+    if (!allowed("read", o.key)) return null;
+    const actions = [];
+    const readDraft = async (sql: boolean) => {
+      try {
+        const draft = await service.text(target(o.key));
+        if (draft.truncated || (sql && o.size > 32768)) {
+          message.warning(
+            text("内容过大，无法导入", "File exceeds the import limit"),
+          );
+          return;
+        }
+        if (sql)
+          route("/sql", {
+            state: { file: o.key.split("/").pop(), sql: draft.content },
+          });
+        else route("/submit", { state: { manifest: draft.content } });
+      } catch (e) {
+        message.error(report(e));
+      }
+    };
+    if (
+      /\.sql$/i.test(o.key) &&
+      runtimeConfig.features.sql &&
+      hasPermission(session, "sqlQuery")
+    )
+      actions.push({
+        key: "sql",
+        label: text("在 SQL 工作台打开", "Open in SQL workspace"),
+        onClick: () => void readDraft(true),
+      });
+    if (runtimeConfig.features.submit && hasPermission(session, "submit")) {
+      if (/\.ya?ml$/i.test(o.key))
+        actions.push({
+          key: "yaml",
+          label: text("导入作业 YAML", "Import job YAML"),
+          onClick: () => void readDraft(false),
+        });
+      if (/\.(py|jar)$/i.test(o.key))
+        actions.push({
+          key: "app",
+          label: text("生成 Spark 作业草稿", "Create Spark job draft"),
+          onClick: () =>
+            route("/submit", {
+              state: {
+                mainFile:
+                  (connection?.provider === "gcs" ? "gs://" : "s3a://") +
+                  root?.bucket +
+                  "/" +
+                  o.key,
+              },
+            }),
+        });
+    }
+    if (isData(o.key))
+      actions.push({
+        key: "preview",
+        label: text("预览数据", "Preview data"),
+        onClick: () => void openData(o),
+      });
+    return actions.length ? (
+      <Dropdown trigger={["click"]} menu={{ items: actions }}>
+        <Button
+          icon={<MoreOutlined />}
+          aria-label={text("开发操作", "Development actions")}
+        />
+      </Dropdown>
+    ) : null;
+  };
   const text = (zh: string, english: string) => (en ? english : zh);
   const [info, setInfo] = useState<StorageInfo>();
   const [selected, setSelected] = useState("");
@@ -258,6 +387,7 @@ export default function ObjectStoragePage() {
   useEffect(() => {
     setDraftFolders([]);
     setFolderOpen(false);
+    setSample(undefined);
   }, [selected, session?.id, session?.tenantId]);
   useEffect(() => {
     setSearchInput("");
@@ -546,6 +676,22 @@ export default function ObjectStoragePage() {
   const currentDraft = draftFolders.includes(prefix);
   return (
     <div className="object-storage-page">
+      <Drawer
+        width="85%"
+        title={sample?.key}
+        open={!!sample}
+        onClose={() => setSample(undefined)}
+      >
+        {sample && (
+          <FilePreview
+            key={JSON.stringify(sample)}
+            en={en}
+            target={sample}
+            load={service.preview}
+            report={report}
+          />
+        )}
+      </Drawer>
       <PageHeader
         title={text("对象存储", "Object storage")}
         subtitle={text(
@@ -644,7 +790,8 @@ export default function ObjectStoragePage() {
                       }
                       onClick={() => {
                         previewRevision.current++;
-                        original.current='';setPreview({
+                        original.current = "";
+                        setPreview({
                           creating: true,
                           content: "",
                           object: {
@@ -766,7 +913,9 @@ export default function ObjectStoragePage() {
                                 onClick={() =>
                                   o.directory
                                     ? navigate(o.key)
-                                    : void showText(o)
+                                    : isData(o.key)
+                                      ? void openData(o)
+                                      : void showText(o)
                                 }
                               >
                                 {o.key.slice(prefix.length) || o.key}
@@ -803,7 +952,7 @@ export default function ObjectStoragePage() {
                         },
                         {
                           title: text("操作", "Actions"),
-                          width: 220,
+                          width: 254,
                           render: (_: unknown, o: StorageObject) =>
                             o.directory ? (
                               <Space>
@@ -837,6 +986,7 @@ export default function ObjectStoragePage() {
                               </Space>
                             ) : (
                               <Space>
+                                {linkedActions(o)}
                                 <Button
                                   aria-label={text("下载", "Download")}
                                   icon={<DownloadOutlined />}
@@ -861,7 +1011,11 @@ export default function ObjectStoragePage() {
                                   }
                                   onClick={() => {
                                     setCopy(o);
-                                    setCopyKey((o.readOnly ? o.key.split("/").at(-1) : o.key) + ".copy");
+                                    setCopyKey(
+                                      (o.readOnly
+                                        ? o.key.split("/").at(-1)
+                                        : o.key) + ".copy",
+                                    );
                                   }}
                                 />
                                 <Popconfirm
@@ -879,7 +1033,9 @@ export default function ObjectStoragePage() {
                                     aria-label={text("删除", "Delete")}
                                     danger
                                     icon={<DeleteOutlined />}
-                                    disabled={o.readOnly || !allowed("delete", o.key)}
+                                    disabled={
+                                      o.readOnly || !allowed("delete", o.key)
+                                    }
                                   />
                                 </Popconfirm>
                                 <Button
@@ -1075,11 +1231,7 @@ export default function ObjectStoragePage() {
                   {
                     key: "audit",
                     label: text("存储操作记录", "Storage operations"),
-                    children: (
-                      <>
-{tab==="audit"&&<StorageAudit/>}
-                      </>
-                    ),
+                    children: <>{tab === "audit" && <StorageAudit />}</>,
                   },
                 ]
               : []),
@@ -1091,13 +1243,22 @@ export default function ObjectStoragePage() {
         width="min(1100px, 95vw)"
         destroyOnClose
         open={!!preview}
-        closable={!saving} maskClosable={!saving} keyboard={!saving}
- onClose={()=>{
- if(saving)return;
- const close=()=>{previewRevision.current++;setPreview(undefined)}
- if(dirty)modal.confirm({title:text("放弃未保存的修改？","Discard unsaved changes?"),onOk:close})
- else close()
- }}
+        closable={!saving}
+        maskClosable={!saving}
+        keyboard={!saving}
+        onClose={() => {
+          if (saving) return;
+          const close = () => {
+            previewRevision.current++;
+            setPreview(undefined);
+          };
+          if (dirty)
+            modal.confirm({
+              title: text("放弃未保存的修改？", "Discard unsaved changes?"),
+              onOk: close,
+            });
+          else close();
+        }}
         extra={
           <Button
             type="primary"
@@ -1118,7 +1279,8 @@ export default function ObjectStoragePage() {
             onClick={() =>
               preview &&
               void mutate(async () => {
-                const revision=previewRevision.current;const out = preview.creating
+                const revision = previewRevision.current;
+                const out = preview.creating
                   ? await service.create(
                       target(preview.object.key),
                       preview.content,
@@ -1131,10 +1293,14 @@ export default function ObjectStoragePage() {
                 setDraftFolders((items) =>
                   materializeDraftFolders(items, preview.object.key),
                 );
-                if(revision===previewRevision.current){
- original.current=preview.content;
- setPreview(current=>current&&current.object.key===preview.object.key?{...current,object:out,creating:false}:current);
- }
+                if (revision === previewRevision.current) {
+                  original.current = preview.content;
+                  setPreview((current) =>
+                    current && current.object.key === preview.object.key
+                      ? { ...current, object: out, creating: false }
+                      : current,
+                  );
+                }
               })
             }
           >
