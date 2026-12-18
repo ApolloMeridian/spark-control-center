@@ -2,6 +2,10 @@
 
 ## 精简 YAML 模板
 
+在「作业模板」中按名称和命名空间找到可复用的作业。修改前，先从版本入口查看已有配置。
+
+![模板列表中的当前版本与可用操作](../images/templates-1440.png)
+
 克隆、重试和保存模板只保留 `apiVersion`、`kind`、`spec` 及必要元数据（名称、命名空间、自定义标签与注解）。运行 `status`、`managedFields`、所有权/finalizer 字段、旧提交者和 `kubectl.kubernetes.io/last-applied-configuration` 均会移除。
 
 从作业保存模板时，编辑窗口展示清理后的 YAML。旧 JSON 模板在编辑、复制、渲染时自动转换。保存会生成不可变的历史版本。
@@ -44,6 +48,8 @@ spec:
 删除历史版本会实际清除 PostgreSQL 中对应 YAML 和参数；已执行工作流的独立冻结快照不受影响。
 
 ## 诊断指纹规则
+
+![告警中心显示当前故障、严重程度、关联作业和最近出现时间](../images/alerts-1440.png)
 
 在告警中心新建规则，选择“诊断指纹”。支持 `APPLICATION_FAILED`、`VOLUME_MOUNT`、`IMAGE_PULL`、`SCHEDULING`、`OOM`、`EXECUTOR_LOST`、`RBAC`，以及集群中已捕获的代码。可直接输入未来新增的代码，无需升级规则编辑器。指纹卡片可快速创建对应代码和命名空间的规则。
 

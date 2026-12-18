@@ -2,11 +2,22 @@
 
 ## Upgrading to 1.8.0
 
-Update the chart and enabled image tags together. No new Secrets are required. The gateway creates worksheet and script version tables on startup. Keep the dedicated Kyuubi server configured for independent Spark sessions. See [SQL](SQL.md), [workflows](WORKFLOWS.md) and [object storage](OBJECT-STORAGE.md) for limits and permission requirements.
+Update the chart and enabled image tags together. No new Secrets are required. The gateway creates worksheet and script version tables on startup. Keep the dedicated Kyuubi server configured for independent Spark sessions. See [SQL](SQL.md#setup), [workflows](WORKFLOWS.md) and [object storage](OBJECT-STORAGE.md) for limits and permission requirements.
+
+### Verify optional components
+
+- **Object storage** uses the same image for the main container and the `preview-decoder` sidecar. With the default chart, look for `2/2` ready containers per storage Pod. Allow for the [decoder memory limit](OBJECT-STORAGE.md#decoder) in your resource quota.
+- **SQL** needs the matching Guard JAR in the Driver. Follow the [dedicated Kyuubi instructions](SQL.md#setup), then run `SELECT 1` in a new worksheet. Open a second worksheet to test a separate session.
+
+Run this check when storage is enabled.
+
+```bash
+kubectl -n spark-console get pods -l app.kubernetes.io/component=object-storage
+```
 
 ## Upgrading to 1.7.0
 
-1. Back up PostgreSQL and the existing values file. Update image tags for all enabled components. For SQL, follow the [Guard upgrade steps](SQL.md).
+1. Back up PostgreSQL and the existing values file. Update image tags for all enabled components. For SQL, follow the [Guard upgrade steps](SQL.md#setup).
 2. The chart enables `overview.resourcePools.includeAllPods` by default. If you manage RBAC, allow cluster-wide listing of Pods and `metrics.k8s.io` nodes. For Spark-only accounting, set this option to `false` before upgrading. Namespace selection scopes applications while pool capacity remains node-based.
 3. Review `runtimeConfig.features`. An omitted `delete` inherits `kill`. Batch actions require `batchOperations`, the individual action and tenant permission. Disabling manual console actions does not pause enabled workflows.
 4. Check `spark_control_center_http_in_flight` (current requests) and `spark_control_center_http_duration_seconds_total` (cumulative request seconds) at the backend `/metrics` endpoint.
@@ -121,10 +132,18 @@ kubectl -n spark-console create configmap oidc-ca \
 
 Set `oidc.ca.existingConfigMap` to that ConfigMap name and `oidc.ca.key` to `ca.crt`. The chart mounts the selected PEM read-only and automatically sets `OIDC_CA_FILE`; no custom `extraVolumes` configuration is required.
 
+For the first installation, generate a local values file from the release chart. Skip this step on upgrade to preserve your settings.
+
 ```bash
-helm upgrade --install spark-console ./charts/spark-control-center \
+helm show values ./spark-control-center-1.8.0.tgz > values-production.local.yaml
+```
+
+Set the image repositories, Secret references, namespaces, database and authentication settings before installing.
+
+```bash
+helm upgrade --install spark-console ./spark-control-center-1.8.0.tgz \
   --namespace spark-console --create-namespace \
-  -f ./charts/spark-control-center/examples/values-production.yaml
+  -f values-production.local.yaml
 ```
 
 The production template enables the backend, same-origin `/api` proxy and PostgreSQL local login. To use OIDC-only login, set `runtimeConfig.auth.mode=oidc`, enable/configure `oidc`, and supply an explicit `oidc.redirectURL`; no initial local administrator is required then. Members of `oidc.adminGroups` are synchronized as administrators on login.
@@ -271,13 +290,13 @@ The backend refreshes every 30 seconds independently of dashboard traffic. The c
 
 Set `overview.resourcePools.includeAllPods: false` to keep the original nodes-only overview role. Disabled collection or a failed Pod list falls back to Spark-only figures. An unavailable node inventory or `overview.resourcePools.enabled: false` falls back to the application summary.
 
-## Tenant permissions in 1.5.3
+## Tenant permissions
 
 Production chart defaults use the real backend and PostgreSQL login, not Mock. Prepare the initial administrator password Secret and database Secret referenced in your single values file. To use OIDC-only login, set runtimeConfig.auth.mode=oidc, enable oidc, configure the provider/client Secret and callback; no initial local administrator Secret is then required. Storage remains disabled unless explicitly enabled.
 
-New admin and viewer accounts default to their corresponding built-in tenants. Upgrades preserve user and project assignments. Configure tenant access in User management. The API and scheduler read policies from PostgreSQL. Release 1.6.1 includes four unprefixed image archives and two Helm packages. [Tenant permissions](WORKFLOWS.md#tenant-and-permission-boundaries) · [Object storage](OBJECT-STORAGE.md) · [SQL deployment](SQL.md)
+New admin and viewer accounts default to their corresponding built-in tenants. Upgrades preserve user and project assignments. Configure tenant access in User management. The API and scheduler read policies from PostgreSQL. [Tenant permissions](WORKFLOWS.md#tenant-and-permission-boundaries) · [Object storage](OBJECT-STORAGE.md) · [SQL deployment](SQL.md#setup)
 
-## Application instances and termination in 1.5.3
+## Application instances and termination
 
 Application details use `/applications/<namespace>/<Kubernetes UID>`. Spark IDs may be absent before startup and can change on an Operator retry, so they are displayed as run information rather than used as the resource identity. Old name links resolve to the live or latest visible instance. Deleting a CR retains its observed PostgreSQL snapshot and same-name replacements appear separately. Only the paginated application browser includes archived instances; resource totals and scheduler reconciliation use live Kubernetes state.
 

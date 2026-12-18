@@ -1,10 +1,13 @@
 # 对象存储插件
 
-这是可选的独立无状态服务，不是嵌入 MinIO Console。默认关闭，不创建插件资源，不要求存储凭证，不改变已有 Spark 作业/工作流能力。
+通过控制台浏览 S3、MinIO 和 GCS。对象存储是独立部署的无状态服务，默认关闭。关闭时 Chart 不创建插件资源，也不要求提供存储凭证。
 
 ## 数据预览和开发操作
 
 拥有 `read` 的用户可以打开 Parquet、Avro、ORC 文件。插件按对象版本读取并在同一 Pod 的独立容器内解码，每副本同时处理一个预览。文件上限 16 MiB，样本最多 50 行、64 列，长值截断。高压缩比或复杂对象可能超出解码资源上限。
+
+<a id="search"></a>
+### 在一个文件中查找多个键
 
 选择要检查的列，粘贴每行一个值，点击「搜索整个文件」或按 `Ctrl+Enter`。默认按单元格文本精确匹配并区分大小写，也可选择忽略大小写的包含匹配。空行和重复值会自动去掉，每行去除首尾空白，最多 20 个值，每个最多 256 个字符。建议已知列名时指定该列，减少比较开销。
 
@@ -12,6 +15,13 @@
 - 命中列表按文件顺序最多返回前 50 行，标明从 1 开始的行号和首个命中列。返回内容受 384 KiB 行数据预算限制。超过展示上限后继续统计，查看每个值旁的计数即可确认是否存在。
 - 仅手动提交触发搜索，每次会按预览时的对象版本重新读取一次文件。多值共用同一次扫描。每副本仅允许一个预览或搜索，扫描按批次限速，每次限制 6 秒 CPU 时间，整个请求最多 25 秒。超时、解码失败或文件已变更时不能推断值不存在。重置直接恢复原预览。
 
+文件浏览器按当前目录下的**名称**搜索。要判断客户编号是否出现在 `orders.parquet` 的内容里，请打开预览，每行填写一个编号。已知字段时选 `customer_id`，不确定字段时选「所有列」。
+
+![扫描 7,001 行，显示三个客户编号的命中数和五条匹配记录](../images/storage-preview-1440.png)
+
+示例中 `C-1854` 命中 3 行，`C-2710` 命中 2 行。全部 7,001 行扫描结束后，才能确认 `C-9190` 没有匹配。若只需筛选一次查询已返回的数据，请使用 [SQL 结果表格](SQL.md#run)。
+
+<a id="decoder"></a>
 ### 宽表内存和故障排查
 
 Parquet 和 ORC 每组最多解码 8 个顶层列。预览只读取前 64 列。指定列搜索先扫描该列，随后从同一份内存数据分组补齐前 50 条命中的展示列。全列搜索按 Parquet 行组或 ORC 条带合并命中，跨列的同一个值在同一行只计一次。Avro 仍按记录读取。
@@ -99,7 +109,26 @@ kubectl -n spark-console create configmap spark-console-storage-wif \
 
 需要 impersonation 时添加官方生成的 service_account_impersonation_url，并授予对应 IAM。Projected JWT 的 audience 必须在外部 Provider allowed audiences 内，不能将 Keycloak 登录 token 用作 KSA WIF。外部 IAM 是第一道边界，页面 Prefix 权限只能进一步收紧，不能替代 IAM。
 
+### GKE KSA 直接授权
+
+当 serviceAccount.create=true 且 serviceAccount.name 留空时，Chart 自动创建专属 KSA。release 与 namespace 均为 spark-console 时，名称是 spark-console-spark-control-center-object-storage。下面直接绑定 KSA principal，不需要 Google 服务账号模拟注解；集群和节点池须已启用 WIF，再授予桶访问权限：
+
+```bash
+gcloud storage buckets add-iam-policy-binding \
+  gs://<GCS_BUCKET> \
+  --role=roles/storage.objectUser \
+  --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/spark-console/sa/spark-console-spark-control-center-object-storage" \
+  --condition=None
+```
+
+release 名称不同请改用实际 namespace/KSA，每个配置桶均需绑定。IAM 与 UI 目录授权必须同时满足。若启用严格网络策略，GKE Dataplane V2 使用 169.254.169.254:80，其他受支持的 GKE 配置使用 169.254.169.252:988（部分配置也需 987）；以当前 GKE 版本官方说明为准，不能假定普通内网端口规则已经涵盖 WIF。
+
+<a id="browse"></a>
 ## 目录、权限与编辑
+
+![桶内目录、数据文件和脚本](../images/object-storage-1440.png)
+
+SQL 网关负责写入和清理 `<sql.results.prefix>pages/` 下的结果页。拥有对应存储权限的用户可以浏览、预览、下载或复制这些文件。同级的 `artifacts/` 和 `staging/` 等目录遵循普通前缀授权规则。[SQL 表授权](SQL.md#grants)不会自动授予文件访问权限。
 
 ### 当前目录搜索
 
@@ -135,36 +164,7 @@ kubectl -n spark-console create configmap spark-console-storage-wif \
 - 审计默认保留 30 天，每分钟最多清理 1000 条插件旧记录，不触碰已有 Spark/工作流审计。权限表不按保留期删除。数据库不可用时拒绝新变更；中断后可能保留 pending/unknown，不宣称数据库与对象存储存在跨系统原子事务。
 - 不完整 S3 multipart 应在 bucket 配置生命周期清理。插件会主动取消正常取消的上传，但丢失票据、异常进程及过期会话仍需底层清理。
 - 默认独立 ClusterIP、KSA 无 Kubernetes RBAC、只读根文件系统。签名 Secret 在主后端和插件间共享，至少 32 字节；轮换后旧上传/分页票据失效，应先完成或取消上传。
-- 插件 NetworkPolicy 是选配项，默认关闭；同一内网部署并不要求本组件额外创建策略，但已有命名空间/集群策略仍然生效。启用后入口仅允许本次 release 后端，出口须放行 DNS、PostgreSQL、存储、Google STS/metadata。仅按端口放行不是目的地白名单，且需 CNI 支持。参见 [Kubernetes 网络策略](https://kubernetes.io/docs/concepts/services-networking/network-policies/) 和 [GKE WIF 网络要求](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)。
+- 插件 NetworkPolicy 是选配项，默认关闭；同一内网部署并不要求本组件额外创建策略，但已有命名空间/集群策略仍然生效。启用后入口允许本次部署的后端和已启用的 SQL 网关，出口须放行 DNS、PostgreSQL、存储、Google STS/metadata。仅按端口放行不是目的地白名单，且需 CNI 支持。参见 [Kubernetes 网络策略](https://kubernetes.io/docs/concepts/services-networking/network-policies/) 和 [GKE WIF 网络要求](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy)。
 - Nginx 对存储接口关闭上传/下载缓冲，单个分片请求上限 17 MiB。外部 Ingress 也须配置至少 17 MiB body 和足够的传输 timeout；长传输不沿用核心 JSON 的 15 秒超时。
 - 三个存储 overlay 已包含 ingress-nginx 的 17m body、关闭缓冲和 600 秒超时注解。其他 Ingress controller 应换用对应配置；调整插件 timeout 后也要同步这些注解。
 - GOMEMLIMIT 默认 180MiB，容器 memory limit 256Mi；资源修改应与分片大小和并发同步。插件故障不参与主后端 readiness，旧页面和调度仍可继续运行。
-
-## 本机验证及内网验收
-
-```bash
-npm install
-npm test
-npm run build
-node scripts/object-storage-local-test.mjs
-QA_VERSION=1.8.0 node scripts/container-object-storage-smoke.mjs
-node scripts/object-storage-helm-test.mjs
-```
-
-脚本创建带独立测试标签的 PostgreSQL/MinIO 容器并自动清理，不连接生产集群。启用浏览器 Mock 可在本地 config.js 中设置 features.objectStorage=true；Mock 上传仅模拟不超过 1 MiB 的文本，真实大文件需测试插件。浏览器回归脚本为 `node scripts/visual-qa-object-storage.mjs`，先启动 `npm run dev -- --host 127.0.0.1`。
-
-本机通过不等于真实 GCS WIF 或内网 Spark 集群验收。部署时检查：登录身份/租户、CA、网络策略、bucket IAM、只读用户及越权目录、上传/下载大文件内存、插件重建后恢复、编辑冲突、审计保留、关闭插件后核心功能。先使用隔离测试 bucket/Prefix，不在生产关键对象上测试删除。
-
-### GKE KSA 直接授权
-
-当 serviceAccount.create=true 且 serviceAccount.name 留空时，Chart 自动创建专属 KSA。release 与 namespace 均为 spark-console 时，名称是 spark-console-spark-control-center-object-storage。下面直接绑定 KSA principal，不需要 Google 服务账号模拟注解；集群和节点池须已启用 WIF，再授予桶访问权限：
-
-```bash
-gcloud storage buckets add-iam-policy-binding \
-  gs://<GCS_BUCKET> \
-  --role=roles/storage.objectUser \
-  --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/spark-console/sa/spark-console-spark-control-center-object-storage" \
-  --condition=None
-```
-
-release 名称不同请改用实际 namespace/KSA，每个配置桶均需绑定。IAM 与 UI 目录授权必须同时满足。若启用严格网络策略，GKE Dataplane V2 使用 169.254.169.254:80，其他受支持的 GKE 配置使用 169.254.169.252:988（部分配置也需 987）；以当前 GKE 版本官方说明为准，不能假定普通内网端口规则已经涵盖 WIF。

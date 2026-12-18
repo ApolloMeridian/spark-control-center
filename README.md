@@ -1,117 +1,39 @@
 # Spark Control Center
 
-[简体中文](README.zh-CN.md) · English
+English · [简体中文](README.zh-CN.md)　|　[Download 1.8.0](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.8.0) · [Deployment and upgrades](docs/en/DEPLOYMENT.md) · [UI tour](docs/en/UI.md)
 
-Spark Control Center is a web console for operating Apache Spark applications on Kubernetes. It combines application lifecycle operations, live and historical resource metrics, Driver UI access, persisted Executor logs, audit records, and role-based access in one deployable package.
+Manage SparkApplications on Kubernetes, query Iceberg tables and schedule pipelines. Spark Control Center brings resource usage, execution logs, SQL history and access audits into one console.
 
-Version 1.8.0 adds [independent SQL worksheets, execution diagnostics and script versions](docs/en/SQL.md), [SQL workflow nodes](docs/en/WORKFLOWS.md) and [Parquet, Avro and ORC previews](docs/en/OBJECT-STORAGE.md).
+## SQL workspace
 
-## Start with a task
+Expand a Polaris namespace and drag a table into the editor. Select SQL and press `Ctrl+Enter` to run it, or clear the selection to run the entire worksheet. Each worksheet has its own Kyuubi session.
 
-| Goal | Where to start |
+![Two SQL worksheets, the orders schema, execution timings and regional sales totals](docs/images/sql-workspace-1440.png)
+
+The example groups orders by region. Sort, filter or copy rows from the stored results without rerunning Spark. Use the timing breakdown to see how long the query spent in the queue, starting a session, executing in Kyuubi and saving results.
+
+[Run the example](docs/en/SQL.md) · [Compare Iceberg snapshots](docs/en/SQL.md#snapshots) · [Manage script versions](docs/en/SQL.md#scripts) · [Grant table access](docs/en/SQL.md#grants)
+
+## From file inspection to scheduled jobs
+
+| Task | Where to start |
 | --- | --- |
-| Check available capacity | Compare Spark requests, other workloads, system reservations and remaining capacity in fixed and elastic pools. Open an [overview card](docs/en/UI.md) to inspect the matching applications. |
-| Investigate a failed or stalled job | Open events, Driver and Executor logs, resource history and Spark UI. Reuse a manifest or subscribe to failures with [templates and alerts](docs/en/TEMPLATES-AND-ALERTS.md). |
-| Schedule jobs or backfill data | Define dependencies and a time zone for Cron in [projects and workflows](docs/en/WORKFLOWS.md). Follow individual application instances from run history. |
-| Browse files or query Iceberg | Enable [object storage](docs/en/OBJECT-STORAGE.md) for S3, MinIO or GCS. Use the [SQL workspace](docs/en/SQL.md) with a dedicated Kyuubi instance to query Polaris tables. |
-| Delegate and review access | Configure tenant modules and namespaces, then grant access to prefixes or tables. Filter core and storage audit records and export the current page. |
+| Check a data file | [Object storage](docs/en/OBJECT-STORAGE.md#search) connects to S3, MinIO or GCS. Preview Parquet, Avro and ORC, then search the entire file for multiple keys. |
+| Schedule SQL and Spark jobs | Connect both task types in [Projects and workflows](docs/en/WORKFLOWS.md#sql-tasks). Configure Cron, dependencies, failure handling and backfills. |
+| Investigate a failed run | Open [application details](docs/en/UI.md#applications) for resource history, events, Driver and Executor logs, and Spark UI. |
+| Estimate remaining cluster capacity | Compare fixed and elastic pools in [Capacity and efficiency](docs/en/UI.md#capacity). Check requests, observed peaks and headroom. |
+| Reuse configuration and track failures | Manage [templates and alerts](docs/en/TEMPLATES-AND-ALERTS.md) and subscribe to diagnostic fingerprints. |
+| Delegate access and review actions | Start with [tenant permissions](docs/en/WORKFLOWS.md#access), then grant tables, views or storage prefixes. Review the [operation audit](docs/en/UI.md#governance). |
 
-## Product views
+![A workflow loads orders, runs sales SQL and quality checks in parallel, then publishes a report](docs/images/workflow-sql-1440.png)
 
-### Application operations
+## Choose your deployment
 
-| Overview | Resources and history |
+| Component | Requirements |
 | --- | --- |
-| ![Operations overview](docs/images/overview-1440.png) | ![Application resource history](docs/images/detail-1440.png) |
-
-### Workflows and automation
-
-| Workflow and task editor | Scheduling |
-| --- | --- |
-| ![Workflow editor](docs/images/workflow-editor-1440.png) | ![Schedule configuration](docs/images/workflow-schedule-1440.png) |
-
-### Configuration and governance
-
-| Application templates | Operation audit |
-| --- | --- |
-| ![Application templates](docs/images/templates-1440.png) | ![Operation audit](docs/images/audit-1440.png) |
-
-See the [UI tour](docs/en/UI.md) for application, log, submission, alert and execution-history views.
-
-### Object storage
-
-| Authorized directories | Text editing |
-| --- | --- |
-| ![Object storage](docs/images/object-storage-1440.png) | ![Text editor](docs/images/object-storage-editor-1440.png) |
-
-### SQL workspace
-
-![SQL workspace with a Polaris table and query results](docs/images/sql-workspace-1440.png)
-
-## Documentation
-
-- [Deployment and configuration](docs/en/DEPLOYMENT.md): containers, Helm, authentication, RBAC and observability.
-- [Templates and alerts](docs/en/TEMPLATES-AND-ALERTS.md): YAML parameters, version management and diagnostic rules.
-- [Workflows and scheduling](docs/en/WORKFLOWS.md): tenants, dependencies, Cron, backfills and persistence.
-- [Security policy](docs/en/SECURITY.md): vulnerability reporting and deployment responsibilities.
-- [Object storage](docs/en/OBJECT-STORAGE.md): optional S3/MinIO and GCS WIF plugin, prefix permissions and local validation.
-- [SQL workspace](docs/en/SQL.md) covers Kyuubi, Polaris, grants and results.
-- [API/environment reference](docs/en/REFERENCE.md): source-checked route, variable and database inventories.
-- [Security hardening](docs/en/HARDENING.md): 1.5.3 changes, upgrade requirements and deployment boundaries.
-
-## Architecture
-
-- **Frontend:** React, TypeScript, Vite, Ant Design, ECharts
-- **Backend:** Go HTTP service with a PostgreSQL-backed workflow scheduler
-- **Object storage:** optional stateless Go service on port 8082, reached through the backend's HMAC-signed gateway; S3/MinIO or GCS WIF credentials remain server-side
-- **SQL workspace:** optional Go gateway with a Spark Catalyst parser, authenticated Kyuubi REST, Polaris Iceberg REST, PostgreSQL grants and private result pages
-- **Integrations:** Kubernetes Spark Operator API, Prometheus, Loki, PostgreSQL, optional OIDC
-- **Deployment:** non-root container images, Nginx same-origin API proxy, Helm and scoped RBAC
-
-The browser talks only to the same-origin `/api` endpoint. Kubernetes, Prometheus, Loki, PostgreSQL, and OIDC credentials remain server-side.
-
-## Local development
-
-Requirements: Node.js 22+ and npm.
-
-```bash
-npm ci
-npm run dev
-```
-
-Local `npm run dev` uses browser-local mock data and mock authentication. Helm defaults use the real API and PostgreSQL login.
-
-Run validation:
-
-```bash
-npm test
-npm run build
-```
-
-Backend validation requires Go 1.26.12 or later:
-
-```bash
-cd backend
-go test ./...
-go vet ./...
-cd ../object-storage
-go test ./...
-go vet ./...
-cd ..
-npm run docs:check
-```
-
-## Container images
-
-Build images without a registry prefix:
-
-```bash
-export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.8.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.8.0 .
-```
+| Console and backend | Start with frontend and backend images, PostgreSQL 14+ and Spark Operator. Prometheus supplies metrics and Loki retains logs. Use local accounts or optional OIDC. |
+| Object storage | Enable `objectStorage.enabled`. The 1.8.0 API and preview decoder share one image and run in the same Pod. Upgrade the chart and image together. |
+| SQL workspace | Enable object storage and `sql.enabled`. Use a dedicated Kyuubi instance, Polaris and the matching SQL Guard JAR. Results go to a configured prefix in an authorized bucket. |
 
 [Release 1.8.0](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.8.0) includes four image archives, Helm charts for the console and dedicated Kyuubi, and the standalone SQL Guard JAR. The core deployment needs only the frontend and backend images.
 
@@ -164,6 +86,53 @@ The backend independently checks every privileged operation; hiding a UI button 
 - Sessions use HttpOnly/SameSite cookies and state-changing API calls enforce same-origin checks.
 - OIDC uses Authorization Code Flow with PKCE and validates issuer, signature, audience, expiry, state, and nonce.
 - Spark operations are namespace-scoped. Pool accounting also lists cluster nodes and, by default, Pods and node metrics. Set `overview.resourcePools.includeAllPods: false` to disable the additional Pod and metrics access.
+
+## Local development
+
+Requirements: Node.js 22+ and npm.
+
+```bash
+npm ci
+npm run dev
+```
+
+Local `npm run dev` uses browser-local mock data and mock authentication. Helm defaults use the real API and PostgreSQL login.
+
+Run validation:
+
+```bash
+npm test
+npm run build
+```
+
+Backend validation requires Go 1.26.12 or later:
+
+```bash
+cd backend
+go test ./...
+go vet ./...
+cd ../object-storage
+go test ./...
+go vet ./...
+cd ..
+npm run docs:check
+```
+
+## Container images
+
+Build images without a registry prefix:
+
+```bash
+export DOCKER_BUILDKIT=1
+docker build -t spark-control-center:1.8.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.8.0 .
+```
+
+## Reference
+
+[API, environment and tables](docs/en/REFERENCE.md) · [Security policy](docs/en/SECURITY.md) · [Deployment hardening](docs/en/HARDENING.md)
 
 ## License
 

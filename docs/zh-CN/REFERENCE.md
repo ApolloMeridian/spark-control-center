@@ -233,8 +233,47 @@ TLS 代理后须配置规范外部 Origin：`PUBLIC_URL`（Helm `backend.publicU
 | `DATABASE_USERNAME` | PostgreSQL 连接/连接池；凭证来自 Secret |
 | `GOMEMLIMIT` | 运行配置；详见配置源码与 Helm values |
 | `HTTP_ADDR` | 运行配置；详见配置源码与 Helm values |
+| `PREVIEW_DECODE_MIB` | `objectStorage.limits.previewDecodeMemoryMiB` |
 | `STORAGE_CONFIG_FILE` | 运行配置；详见配置源码与 Helm values |
+| `STORAGE_PREVIEW_MODE` | Helm 设为 `socket`，使用预览解码容器 |
 | `STORAGE_SIGNING_KEY` | 运行配置；详见配置源码与 Helm values |
+
+## SQL 网关环境变量
+
+[SQL 部署指南](SQL.md#setup)说明了独立 Kyuubi 实例、Polaris 服务身份和结果存储连接的配置。以 `Key` 结尾的配置项指定引用的 Secret 中的字段名，凭证值请放在 Secret 中。
+
+| 变量 | Helm 配置来源 |
+| --- | --- |
+| `DATABASE_HOST` | `database.host` |
+| `DATABASE_NAME` | `database.name` |
+| `DATABASE_PASSWORD` | `database.credentials.passwordKey` |
+| `DATABASE_PORT` | `database.port` |
+| `DATABASE_SSLMODE` | `database.sslMode` |
+| `DATABASE_USERNAME` | `database.credentials.usernameKey` |
+| `SQL_ALLOW_HTTP` | `sql.tls.allowHTTP` |
+| `SQL_AUDIT_RETENTION` | `sql.audit.retention` |
+| `SQL_BOOTSTRAP_USERS` | `objectStorage.bootstrapGrants` |
+| `SQL_CATALOG_NAME` | `sql.catalog.name` |
+| `SQL_CA_FILE` | `sql.tls.caConfigMap` |
+| `SQL_ENABLE_ORPHAN_FILES` | `sql.policy.enableOrphanFiles` |
+| `SQL_HISTORY_RETENTION` | `sql.history.retention` |
+| `SQL_KYUUBI_URL` | `sql.kyuubi.url` |
+| `SQL_MAX_BYTES` | `sql.limits.maxBytes` |
+| `SQL_MAX_ROWS` | `sql.limits.maxRows` |
+| `SQL_METADATA_CONCURRENCY` | `sql.limits.metadataConcurrency` |
+| `SQL_METADATA_MAX_BYTES` | `sql.limits.metadataBytes` |
+| `SQL_PER_USER_CONCURRENCY` | `sql.limits.perUserConcurrency` |
+| `SQL_POLARIS_CLIENT_ID` | `sql.catalog.clientIDKey` |
+| `SQL_POLARIS_CLIENT_SECRET` | `sql.catalog.clientSecretKey` |
+| `SQL_POLARIS_REALM` | `sql.catalog.realm` |
+| `SQL_POLARIS_ROLE` | `sql.catalog.principalRole` |
+| `SQL_POLARIS_URL` | `sql.catalog.url` |
+| `SQL_POLARIS_WAREHOUSE` | `sql.catalog.warehouse` |
+| `SQL_QUERY_TIMEOUT` | `sql.limits.queryTimeout` |
+| `SQL_RESULT_TTL` | `sql.limits.resultTTL` |
+| `SQL_SIGNING_KEY` | `objectStorage.internalAuth.signingKeyKey` |
+| `SQL_STORAGE_URL` | Helm 生成的对象存储内部服务地址 |
+| `SQL_WORKERS` | `sql.limits.workers` |
 
 ## 持久化数据表
 

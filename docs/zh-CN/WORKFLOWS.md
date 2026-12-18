@@ -2,22 +2,38 @@
 
 同一工作流可以混合编排 SparkApplication 与 Spark SQL 节点。工作流定义、调度游标和执行状态保存在 PostgreSQL。
 
+<a id="sql-tasks"></a>
 ## SQL 节点
 
 启用 SQL 并授予工作流编辑权、SQL 查询权及对应对象权限。节点类型选择 Spark SQL，填写语句或从脚本库复制当前版本。复制后的内容对项目读者可见，请勿写入凭证。节点命名空间继续限制项目访问，SQL 使用指定的 Kyuubi 部署，并以手动执行人、定时计划或补数的负责人身份提交。含 SQL 的工作流更新版本后，需要重新保存定时计划以确认新版定义。
 
 每次尝试使用独立请求 ID 和独立会话。试运行只检查执行计划，正式运行时逐条复核授权。需要交互确认的语句不能自动执行。支持 `$[yyyy-MM-dd-1]` 和已声明的 `{{name}}` 参数。重试可能重复已提交的变更，写入逻辑应保证幂等。任务历史可通过查询 ID 跳转查看本人有权访问的结果。
 
+### 每日汇总订单
+
+在数据载入之后添加 **Spark SQL** 节点。可以复制[已保存脚本](SQL.md#scripts)的当前版本，也可以直接填写 SQL。在「参数定义」里添加字符串参数 `businessDate`，默认值填 `$[yyyy-MM-dd-1]`。即使在次年 1 月补跑 12 月 16 日的任务，查询仍会读取 12 月 15 日的数据。
+
+```sql
+SELECT region, COUNT(*) AS orders, SUM(amount) AS revenue
+FROM polaris.analytics.orders
+WHERE order_date = DATE '{{businessDate}}'
+GROUP BY region;
+```
+
+![SQL 节点的上游依赖、日期参数与聚合查询](../images/workflow-sql-task-1440.png)
 
 ## 查找一次执行
 
 先选择项目，再打开工作流或任务执行历史。按工作流、触发方式、状态、操作人或时间筛选。列表只请求当前标签页，打开实例才加载 DAG 和任务详情。新记录保存 SparkApplication UID，同名重建后仍可追溯到原实例。
 
+<a id="access"></a>
 ## 租户与项目
 
 新管理员账户默认进入内置 `admin` 租户（全部模块权限），新普通账户默认进入 `viewer` 租户（仅运行总览、Spark 作业）。升级保留已有账户绑定及项目所属租户，包括 `default`，不自动迁移历史项目。尚未设置策略的历史租户保留原有效权限，直到管理员明确配置租户策略。OIDC 再次登录保留自定义租户绑定；仍处于角色默认内置租户的账户在 OIDC 组映射角色变化时，切换至对应默认租户。
 
 管理员在“用户管理 → 租户管理”统一配置命名空间、作业提交/终止/删除、作业模板、工作流/调度/执行历史（不可访问/只读/管理）、告警（不可访问/只读/管理）和对象存储入口。策略适用于租户所有账户；内置 `admin` 策略不可修改。管理员角色保留账户/租户管理及审计权限，但数据操作仍遵守租户策略与项目隔离。普通用户也可通过租户获得明确授予的操作权限。关闭全部命名空间且列表为空时，拒绝所有命名空间访问；“全部”仅限后端配置范围，不扩大 Kubernetes RBAC。
+
+租户启用 SQL 后可选择「执行查询」或「执行查询与管理授权」。前者提供工作台入口，有工作流编辑权时还可配置 SQL 节点。后者额外开放「表授权」。两种级别访问数据都需要[对象授权](SQL.md#grants)。
 
 工作流管理包含配置、执行、补数与运行控制。跨命名空间 DAG 采用整体权限检查。模板仍为按命名空间授权的共享库，外部 kubectl 作业沿用命名空间权限，工作流创建的作业还校验租户归属。策略修改在后续认证请求与调度检查中生效，不会自动终止已有 Spark 作业或中断正在传输的流。租户主动变更均写入操作审计。
 
@@ -81,11 +97,4 @@ workflows:
 
 前端入口从后端和工作流开关派生，纯前端 Mock 演示不模拟工作流。升级前备份 PostgreSQL，启动时增量迁移。关闭 scheduler 会暂停所有协调动作（包括排队中的终止），已提交 Kubernetes 作业仍继续运行；重新启用后恢复数据库状态。执行历史暂不自动清理。多副本必须共享同一数据库和 Kubernetes 上下文，回滚时不要让旧后端与新调度器同时运行。
 
-```bash
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-helm upgrade --install spark-console ./charts/spark-control-center \
-  --namespace spark-console --create-namespace \
-  -f charts/spark-control-center/examples/values-production.yaml \
-  -f values.local.yaml
-```
+[部署与升级说明](DEPLOYMENT.md)

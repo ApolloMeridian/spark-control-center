@@ -2,18 +2,29 @@
 
 ## 1.8.0 升级检查
 
-同步升级 Chart 和已启用的镜像，无需新增 Secret。SQL 网关启动时自动创建工作表和脚本版本表。专用 Kyuubi 需要启用独立 Spark 会话。操作限制与权限要求见 [SQL](SQL.md)、[工作流](WORKFLOWS.md) 和[对象存储](OBJECT-STORAGE.md)。
+同步升级 Chart 和已启用的镜像，无需新增 Secret。SQL 网关启动时自动创建工作表和脚本版本表。专用 Kyuubi 需要启用独立 Spark 会话。操作限制与权限要求见 [SQL](SQL.md#setup)、[工作流](WORKFLOWS.md) 和[对象存储](OBJECT-STORAGE.md)。
+
+### 检查选配组件
+
+- **对象存储**的主容器与 `preview-decoder` 解码容器使用同一镜像。默认 Chart 下每个存储 Pod 应显示 `2/2` 就绪。命名空间资源配额要为[解码容器](OBJECT-STORAGE.md#decoder)留出内存。
+- **SQL 工作台**需要 Driver 加载配套的 Guard JAR。按[专用 Kyuubi 配置](SQL.md#setup)更新后，在新工作表中运行 `SELECT 1`，再打开第二张工作表检查独立会话。
+
+启用对象存储时，执行以下命令查看就绪状态。
+
+```bash
+kubectl -n spark-console get pods -l app.kubernetes.io/component=object-storage
+```
 
 ## 1.7.0 升级检查
 
-1. 备份 PostgreSQL 和当前 values，更新所有启用组件的镜像标签。使用 SQL 时按 [SQL 升级指南](SQL.md)同步更新 Guard JAR。
+1. 备份 PostgreSQL 和当前 values，更新所有启用组件的镜像标签。使用 SQL 时按 [SQL 升级指南](SQL.md#setup)同步更新 Guard JAR。
 2. 默认启用 `overview.resourcePools.includeAllPods`。如自行维护 RBAC，请允许在集群范围列出 Pod 和 `metrics.k8s.io` 中的 Node。若只允许统计 Spark，升级前将此项设为 `false`。命名空间筛选改变作业范围，资源池总容量仍按节点计算。
 3. 核对 `runtimeConfig.features`。`delete` 省略时继承 `kill`。批量操作还要求启用 `batchOperations` 和对应单项操作，租户权限仍须满足。关闭控制台手动操作不会暂停已启用的工作流。
 4. 检查后端 `/metrics` 的 `spark_control_center_http_in_flight`（当前请求数）和 `spark_control_center_http_duration_seconds_total`（累计请求耗时，秒）。
 
 ### 容量采样
 
-升级 1.6.5 时保留原有 values，更新 Chart 和启用组件的镜像。后端启动时自动创建采样表。建议使用 PostgreSQL 15 或更新版本，趋势聚合依赖 PostgreSQL 14 引入的 `date_bin`。首次部署没有历史回填。以下两项都可省略。
+从 1.6.5 升级时保留原有 values，更新 Chart 和启用组件的镜像。后端启动时自动创建采样表。建议使用 PostgreSQL 15 或更新版本，趋势聚合依赖 PostgreSQL 14 引入的 `date_bin`。首次部署没有历史回填。以下两项都可省略。
 
 ```yaml
 overview:
@@ -254,13 +265,13 @@ Driver 日志页使用独立查询，不受详情快照中最后 5000 行诊断�
 
 Executor 日志通过 Loki `query_range` 查询，Pod 删除后仍可按时间范围和正/倒序查看。PostgreSQL 保存已删除作业的生命周期快照与诊断；SSE 之外保留定时刷新以恢复断线。`/healthz` 检查进程存活，`/readyz` 检查 Kubernetes 和 PostgreSQL。
 
-## 1.5.3 租户权限与生产默认配置
+## 租户权限与生产默认配置
 
 Chart 默认使用真实后端与 PostgreSQL 登录，不再默认 Mock。在单个 values 文件中指定初始管理员密码 Secret 和数据库 Secret。仅使用 OIDC 时设置 runtimeConfig.auth.mode=oidc、启用 oidc 并配置客户端 Secret/回调，此模式不要求初始本地管理员 Secret。存储仍需显式开启。
 
-新管理员和普通账户默认进入对应的内置租户。升级保留账户与项目所属租户。在用户管理中配置租户权限，API 和调度器从 PostgreSQL 读取策略。1.6.1 发布包含四个无私有前缀的镜像包和两个 Helm 包。[租户权限](WORKFLOWS.md) · [对象存储](OBJECT-STORAGE.md) · [SQL 部署](SQL.md)
+新管理员和普通账户默认进入对应的内置租户。升级保留账户与项目所属租户。在用户管理中配置租户权限，API 和调度器从 PostgreSQL 读取策略。[租户权限](WORKFLOWS.md) · [对象存储](OBJECT-STORAGE.md) · [SQL 部署](SQL.md#setup)
 
-## 1.5.3 作业实例与终止操作
+## 作业实例与终止操作
 
 详情地址采用 `/applications/<namespace>/<Kubernetes UID>`。Spark ID 在启动前可能为空，Operator 重试时也可能变化，因此作为运行信息展示，不用作资源身份。旧名称链接会解析到当前或最新可见实例。CR 删除后保留已观测的 PostgreSQL 快照；删除后重建的同名资源在列表中分别显示。只有分页作业浏览器包含历史实例，总览资源统计及调度器仍使用 Kubernetes 实时状态。
 

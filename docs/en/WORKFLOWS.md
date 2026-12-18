@@ -2,22 +2,38 @@
 
 SparkApplication and Spark SQL tasks can share a DAG. The scheduler keeps the workflow definition, cursor and run state in PostgreSQL.
 
+<a id="sql-tasks"></a>
 ## SQL nodes
 
 Enable SQL and grant workflow editing, SQL access and the required object privileges. Select **Spark SQL** in the task editor. Enter SQL or copy a saved version into the workflow. This copy is visible to project readers. Keep credentials out of SQL. The node namespace still controls project access. SQL runs in the configured Kyuubi deployment with the manual, schedule or backfill owner's identity. Re-save the schedule after a workflow version change to approve the new definition.
 
 Each attempt has a unique request key and an isolated session. Dry run checks planning. Runtime grants are checked again for each statement. Statements requiring interactive confirmation cannot run unattended. Use `$[yyyy-MM-dd-1]` or declared `{{name}}` values. Retry can repeat previously committed statements, so use idempotent writes. Follow the query ID in task history to inspect the result with your own permissions.
 
+### Schedule a daily aggregation
+
+Add a **Spark SQL** task after the load step. You can copy the current version of a [saved SQL script](SQL.md#scripts) or enter SQL directly. In **Parameter definitions**, add the string parameter `businessDate` with default `$[yyyy-MM-dd-1]`. A backfill for December 16 reads December 15, even if you run it in January.
+
+```sql
+SELECT region, COUNT(*) AS orders, SUM(amount) AS revenue
+FROM polaris.analytics.orders
+WHERE order_date = DATE '{{businessDate}}'
+GROUP BY region;
+```
+
+![Spark SQL task with an upstream dependency and a date parameter](../images/workflow-sql-task-1440.png)
 
 ## Find a run
 
 Select a project and open workflow or task history. Filter by workflow, trigger, state, operator or time. Only the active tab loads its page. Open a run to retrieve the DAG and tasks. New task records retain the SparkApplication UID so a reused name still links to the original instance.
 
+<a id="access"></a>
 ## Tenant and permission boundaries
 
 New administrator accounts start in the built-in `admin` tenant (all module permissions); new viewer accounts start in `viewer` (overview and applications only). Upgrades preserve existing user assignments and project ownership, including `default`. Existing tenants without an explicit policy retain legacy effective permissions until an administrator configures the tenant. This avoids migrating or hiding historical projects. Custom tenant assignments survive subsequent OIDC logins; accounts still in their role-default built-in tenant switch to the corresponding default when the mapped OIDC role changes.
 
 Administrators configure namespace access, Spark submission/termination/deletion, templates, workflows/schedules/history (none/read/manage), alerts (none/read/manage) and storage access in **User management → Manage tenants**. These policies apply equally to all accounts in the tenant. The built-in `admin` policy cannot be changed. Administrator roles retain account/tenant management and audit access, but do not bypass data permissions or project tenant boundaries. Viewer roles may receive explicit operational permissions through their tenant. An empty namespace list with All disabled denies namespace access; All means every namespace already configured on the backend, not cluster-wide RBAC.
+
+The SQL tenant setting has two enabled levels. **Run queries** opens the workspace and allows SQL tasks for workflow editors. **Run queries and manage grants** also opens **Table grants**. Both levels require [object grants](SQL.md#grants) to access data.
 
 Workflow manage permission includes configuration, execution, backfill and run control. Namespace authorization is checked for every node. A mixed-namespace workflow is hidden as a whole when any node is unauthorized. Templates remain a namespace-authorized shared library; external/kubectl SparkApplications retain namespace-based visibility. Workflow-created application detail, list, stream and batch-operation access also check tenant ownership. Changing a tenant policy takes effect on subsequent authenticated requests and scheduler checks; it does not terminate existing Spark applications or interrupt streams already in progress. All explicit tenant changes are audited.
 
@@ -97,13 +113,6 @@ workflows:
 
 The frontend feature switch derives from backend availability and `workflows.enabled`. Workflow operations are not simulated in the standalone frontend mock demo. Multiple backend replicas must share the same PostgreSQL database and Kubernetes context. `/v1/workflows/scheduler` exposes the persisted scheduler heartbeat; `/metrics` adds workflow queue, active runs/tasks, failed tasks and schedule-lag gauges. History retention is manual in this release; there is no automatic data purging.
 
-Before upgrading, back up PostgreSQL. Migrations are additive and all older users are assigned `default`. To stop reconciliation without losing state, set `workflows.scheduler.enabled=false`; jobs already submitted to Kubernetes continue independently. Re-enable to recover persisted runs. Disabling the scheduler also pauses application of queued cancel actions; leave it enabled until requested cancellations finish. Do not run an older backend concurrently with the new scheduler during rollback.
+Before upgrading, back up PostgreSQL. Upgrades preserve existing user and project tenant assignments. To stop reconciliation without losing state, set `workflows.scheduler.enabled=false`; jobs already submitted to Kubernetes continue independently. Re-enable to recover persisted runs. Disabling the scheduler also pauses application of queued cancel actions; leave it enabled until requested cancellations finish. Do not run an older backend concurrently with the new scheduler during rollback.
 
-```bash
-docker build -t spark-control-center:1.6.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.6.0 .
-helm upgrade --install spark-console ./charts/spark-control-center \
-  --namespace spark-console --create-namespace \
-  -f charts/spark-control-center/examples/values-production.yaml \
-  -f values.local.yaml
-```
+[Deployment and upgrade instructions](DEPLOYMENT.md)

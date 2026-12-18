@@ -1,8 +1,19 @@
-# Hardening changes (1.5.3)
+# Deployment hardening
+
+## Controls for current deployments
+
+| Component | What to check |
+| --- | --- |
+| SQL | [Tenant access and object grants](SQL.md#grants), UUID binding, and isolation of the [Kyuubi service and Driver credentials](SQL.md#setup). |
+| Storage | [Prefix permissions](OBJECT-STORAGE.md#browse) on saved results, JARs and staging. Review bucket access independently of SQL grants. |
+| Workflows | [Execution identity](WORKFLOWS.md#sql-tasks) for manual, scheduled and backfill runs. Review the project readers before copying scripts. |
+| Operations | [Upgrade checks](DEPLOYMENT.md), [audit filters](UI.md#governance) and the [API reference](REFERENCE.md). |
+
+## Migration from releases before 1.5.3
 
 Version 1.5.3 includes the security and performance changes below. Back up PostgreSQL and validate the upgrade before rollout.
 
-## Upgrade requirements
+### Upgrade requirements
 
 - Set `backend.publicURL` to the browser-visible origin, without a path. Helm can derive it from the explicit OIDC callback or Ingress host/TLS. An external TLS terminator not represented in the chart requires an explicit value. Client Forwarded headers no longer determine trust or Secure cookies.
 - OIDC requires an explicit absolute `oidc.redirectURL`, exactly matching the provider registration. Dynamic request-header callbacks are not supported.
@@ -34,10 +45,6 @@ Version 1.5.3 includes the security and performance changes below. Back up Postg
 - The jobs page uses SQL filtering, tenant checks, sorting, favorites, count and LIMIT/OFFSET over a live index. A DB-clock namespace lease coordinates collection across replicas every five seconds; fencing prevents an expired collector from overwriting a replacement. Missing or older-than-90-second collections return 503/retry. Queries use one repeatable-read snapshot. This bounded freshness is for display, never authorization to mutate.
 - Historical tenant quarantine and one-time Bootstrap revocation semantics from the first round remain in force. Destination-level CNI egress and real-cloud IAM/Kubernetes acceptance remain deployment responsibilities.
 
-## Validation and references
+## Dependency checks
 
-Run `npm audit`, `npm test`, `npm run build`, `npm run docs:check`, `node scripts/security-browser-test.mjs`, `node scripts/object-storage-local-test.mjs` and `node scripts/object-storage-helm-test.mjs`. The security browser fixture exercises the production sandbox policy in Edge/Chromium; HTTP and SQL tests cover ticket authorization/revocation. Docker integration uses isolated PostgreSQL/MinIO. Tests cover shared-namespace tenant reads/writes/versions, failed name collisions, scheduler/config lock separation, alert lease competition/recovery, proxy ownership, CSRF and credential stripping. GCS SDK/protocol fixtures do not replace real WIF/IAM acceptance.
-
-See the source-checked [API/environment/table reference](REFERENCE.md). Keep private audit reports, values, credentials and local artifacts out of Git.
-
-CI also runs `go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...` separately in `backend` and `object-storage`. The gate checks reachable symbols; inspect verbose package/module findings too. The unused, unmaintained `x/crypto/openpgp` package remains a module-level advisory because the supported bcrypt dependency shares its module; OpenPGP is not imported. No production penetration test or full operating-system image CVE scan is claimed.
+CI runs `govulncheck` separately for `backend` and `object-storage`. Review package and module advisories alongside reachable symbols. Scan the base images separately. Keep private reports, values, credentials and local artifacts out of Git.

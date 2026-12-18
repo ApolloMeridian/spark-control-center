@@ -1,5 +1,14 @@
 # UI tour
 
+[Capacity and efficiency](#capacity) · [Application operations](#applications) · [Workflows and scheduling](#workflows) · [Object storage](#storage) · [Templates, alerts and governance](#governance)
+
+## SQL workspace
+
+Choose a table in the metadata tree, drag its name into a worksheet and run a selection. The result pane shows the time spent in each stage and the saved rows. Use [query history](SQL.md#history) to reopen a result or [the snapshot inspector](SQL.md#snapshots) to compare changes between commits.
+
+![SQL workspace with a regional sales query](../images/sql-workspace-1440.png)
+
+<a id="capacity"></a>
 ## Capacity and efficiency
 
 Open **Capacity & efficiency** on the overview and select a time window and namespace. Review fixed and elastic pressure, then narrow the Spark workloads by owner, image or workflow. Pool and personal SQL data follow the time window only.
@@ -12,6 +21,7 @@ Open **Capacity & efficiency** on the overview and select a time window and name
 - Expand a role for its UID, image and sizing inputs. With at least 15 complete samples and no gaps in observed metrics, suggested requests add 25% to peak Pod CPU and 30% to peak Pod memory, rounding up to half cores and whole GiB. For constant counts, divide each buffered aggregate peak by the existing per-Pod request and round up the larger result. Test resizing separately from instance count changes. Check skew, GC, memory overhead and deadlines before changing a workload.
 - Successful SQL requests are grouped by elapsed time below 10 seconds, 10 to under 60 seconds and at least 60 seconds. Queue time ends when the gateway starts processing. The engine chart correlates submissions with resource requests during observed engine intervals. It cannot measure individual statement consumption.
 
+<a id="applications"></a>
 ## Application operations
 
 Choose a namespace and time range on the overview. Pending and failure cards open grouped states. History cards also carry the time bounds and include archived instances. Reset filters for all authorized namespaces. Preview a batch before killing or deleting jobs and inspect each result. Reselect any application recreated under the same name.
@@ -28,51 +38,79 @@ Driver logs support latest/range queries, previous/next line windows and Loki ti
 
 ![Resource details](../images/detail-1440.png)
 
+<details>
+<summary>Driver and Executor logs</summary>
+
 ![Executor logs](../images/executor-logs-1440.png)
 
 ![Driver log ranges](../images/driver-log-range-1440.png)
 
-Administrators submit YAML after server-side validation and inspect the normalized manifest before creating an application.
+</details>
+
+If your tenant allows submission, validate the YAML and review the normalized manifest before creating the application.
 
 ![YAML submission](../images/submit-1440.png)
 
+<a id="workflows"></a>
 ## Workflows and scheduling
 
 Projects organize workflows and tasks. Drag task ports to build dependencies and configure typed parameter defaults, including logical-time expressions.
 
-![Project organization](../images/workflow-projects-1440.png)
+[Configure a Spark SQL task and its parameters](WORKFLOWS.md#sql-tasks)
 
-![Workflow task editor](../images/workflow-editor-1440.png)
+![Workflow task editor](../images/workflow-sql-1440.png)
 
 Configure second-level Cron using dropdowns or a custom expression. Preview executions within the validity window; use project-scoped histories to inspect workflow and task instances.
+
+<details>
+<summary>Schedule and execution history</summary>
 
 ![Cron schedule builder](../images/workflow-schedule-1440.png)
 
 ![Execution history](../images/workflow-history-1440.png)
 
+</details>
+
 Backfill previews show the first 50 occurrences. Choose forward/reverse order and a failure policy, then confirm the entire range for durable serial execution.
+
+<details>
+<summary>Backfill settings</summary>
 
 ![Backfill configuration](../images/workflow-backfill-1440.png)
 
+</details>
+
+<a id="storage"></a>
 ## Object storage
 
 Create empty directories as drafts; they become persistent only when a file is written beneath them. Search matches files and folder names across the current directory without descending into subdirectories. See [object-storage setup and permissions](OBJECT-STORAGE.md).
 
-![Draft folder](../images/object-storage-draft-folder-1440.png)
+![Files and folders in a bucket](../images/object-storage-1440.png)
 
-![Prefix search](../images/object-storage-search-1440.png)
+To find a value **inside** a Parquet, Avro or ORC file, open the file and use [Search entire file](OBJECT-STORAGE.md#search).
 
+<a id="governance"></a>
 ## Templates, alerts and governance
 
 Reuse parameterized YAML templates and manage their versions. Diagnostic rules match observed or custom failure codes; alert evidence links back to application diagnostics.
 
 ![Template library](../images/templates-1440.png)
 
+<details>
+<summary>Template parameters</summary>
+
 ![Template parameter editor](../images/template-editor-1440.png)
+
+</details>
 
 ![Alert center](../images/alerts-1440.png)
 
+<details>
+<summary>Diagnostic rule</summary>
+
 ![Diagnostic rule](../images/diagnostic-rule-1440.png)
+
+</details>
 
 Filter audit records by operator, operation, result and keyword.
 
@@ -80,6 +118,11 @@ Filter audit records by operator, operation, result and keyword.
 
 Manage accounts, namespace permissions and tenant assignments from User management.
 
+<details>
+<summary>User management</summary>
+
 ![User management](../images/users-1440.png)
+
+</details>
 
 Return to the [English README](../../README.md).

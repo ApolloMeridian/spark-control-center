@@ -1,8 +1,19 @@
-# 安全加固（1.5.3）
+# 部署安全加固
+
+## 当前部署的安全检查
+
+| 组件 | 检查内容 |
+| --- | --- |
+| SQL | [租户和对象授权](SQL.md#grants)、UUID 绑定、[专用 Kyuubi 和 Driver 凭证隔离](SQL.md#setup)。 |
+| 对象存储 | 分别检查结果页、JAR 和暂存目录的[前缀授权](OBJECT-STORAGE.md#browse)。单独核对存储桶权限。 |
+| 工作流 | 检查手动、定时和补数的[执行身份](WORKFLOWS.md#sql-tasks)。复制脚本前核对项目读者。 |
+| 运行维护 | [升级检查](DEPLOYMENT.md)、[审计筛选](UI.md#governance)与 [API 参考](REFERENCE.md)。 |
+
+## 从 1.5.3 之前的版本迁移
 
 1.5.3 包含以下安全与性能改进。上线前请备份 PostgreSQL 并验证升级。
 
-## 升级要求
+### 升级要求
 
 - 将 `backend.publicURL` 设置为浏览器访问的 Origin，不含路径。Chart 可从固定 OIDC 回调或 Ingress host/TLS 派生；外部 TLS 终止不在 Chart 中时必须显式填写。不再依赖客户端 Forwarded 头决定信任或 Secure Cookie。
 - OIDC 必须显式设置完整 `oidc.redirectURL`，与身份提供商登记值一致，不再根据请求头动态拼接。
@@ -34,10 +45,6 @@
 - 作业页改用 SQL 完成筛选、租户校验、排序、收藏、总数和 LIMIT/OFFSET 分页。数据库时钟租约协调所有副本每五秒采集，过期采集者不能覆盖新快照；索引未就绪或超过九十秒返回 503 提示重试。计数与分页使用同一可重复读快照。有界延迟仅用于展示，不用于授权变更操作。
 - 第一轮的历史租户隔离与 Bootstrap 一次性撤销语义继续生效。目标地址级 CNI 出站规则、真实云 IAM/Kubernetes 验收仍需部署环境验证。
 
-## 验证与参考
+## 依赖检查
 
-执行 `npm audit`、`npm test`、`npm run build`、`npm run docs:check`、`node scripts/security-browser-test.mjs`、`node scripts/object-storage-local-test.mjs` 和 `node scripts/object-storage-helm-test.mjs`。安全浏览器 fixture 在 Edge/Chromium 中验证生产沙箱策略，HTTP/SQL 测试覆盖票据鉴权与撤销。Docker 集成使用隔离 PostgreSQL/MinIO，覆盖租户读写/版本、失败同名任务、调度/配置锁分离、告警租约竞争/恢复、代理归属、CSRF 与凭证剥离。GCS SDK/协议模拟不代替真实 WIF/IAM 验收。
-
-完整路由/变量/表清单见[源码核对参考](REFERENCE.md)。私有审计输入、values、凭证和本地工件不纳入 Git。
-
-CI 还分别在 `backend` 和 `object-storage` 执行 `go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...`。门禁检查可达符号，仍应查看 verbose 中的包/模块提示。未使用、已停止维护的 `x/crypto/openpgp` 与受支持的 bcrypt 依赖位于同一模块，因此保留模块级提示；项目没有导入 OpenPGP。本轮不宣称完成生产渗透测试或镜像操作系统全量 CVE 扫描。
+CI 分别对 `backend` 和 `object-storage` 运行 `govulncheck`。检查可达符号的同时，请核对包和模块级提示。基础镜像需要单独扫描。私有报告、环境配置、凭证和本地构建产物请勿提交到 Git。

@@ -1,110 +1,39 @@
 # Spark Control Center
 
-简体中文 · [English](README.md)
+[English](README.md) · 简体中文　|　[下载 1.8.0](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.8.0) · [部署与升级](docs/zh-CN/DEPLOYMENT.md) · [界面导览](docs/zh-CN/UI.md)
 
-Spark Control Center 是面向 Kubernetes 上 Apache Spark 作业的运维控制台，将作业生命周期管理、实时及历史资源指标、Driver UI、Executor 持久化日志、操作审计和权限控制整合为一套可独立部署的应用。
+在 Kubernetes 上管理 SparkApplication、查询 Iceberg 表、编排定时任务。Spark Control Center 把作业资源、执行日志、SQL 历史和权限审计放在同一个控制台里。
 
-1.8.0 新增 [SQL 独立工作表会话、执行诊断和脚本版本](docs/zh-CN/SQL.md)、[工作流 SQL 节点](docs/zh-CN/WORKFLOWS.md)及 [Parquet、Avro、ORC 数据预览](docs/zh-CN/OBJECT-STORAGE.md)。
+## SQL 工作台
 
-## 从任务开始
+展开 Polaris 命名空间，把表拖到编辑器中。选中 SQL 按 `Ctrl+Enter` 执行选区，未选中时执行整份工作表。每张工作表有独立的 Kyuubi 会话。
 
-| 我要做什么 | 从哪里开始 |
+![SQL 工作台中的两张工作表、订单表字段、执行耗时和按地区汇总的结果](docs/images/sql-workspace-1440.png)
+
+上图按地区汇总订单。在结果表中排序、筛选或复制行时，工作台直接读取已保存的结果。执行耗时能帮助判断时间花在排队、会话启动、Kyuubi 执行还是结果写入。
+
+[跟着示例运行查询](docs/zh-CN/SQL.md) · [对比 Iceberg 快照](docs/zh-CN/SQL.md#snapshots) · [管理脚本版本](docs/zh-CN/SQL.md#scripts) · [配置表授权](docs/zh-CN/SQL.md#grants)
+
+## 从文件到定时作业
+
+| 任务 | 操作入口 |
 | --- | --- |
-| 判断集群还能承载多少作业 | 在[运行总览](docs/zh-CN/UI.md)对照固定池和弹性池的申请量、系统预留及剩余容量。点击状态卡片查看同一命名空间和时间范围内的作业。 |
-| 处理失败和卡住的作业 | 在作业详情查看事件、Driver 与 Executor 日志、资源曲线和 Spark UI。使用[模板与告警](docs/zh-CN/TEMPLATES-AND-ALERTS.md)复用配置或订阅故障。 |
-| 安排周期运行和补数 | 在[项目与工作流](docs/zh-CN/WORKFLOWS.md)编排任务依赖、设置带时区的 Cron，再从执行历史追踪具体作业实例。 |
-| 浏览文件或查询 Iceberg | 启用[对象存储](docs/zh-CN/OBJECT-STORAGE.md)管理 S3、MinIO 或 GCS 文件，或使用 [SQL 工作台](docs/zh-CN/SQL.md)通过专用 Kyuubi 查询 Polaris 表。 |
-| 委派权限并追踪操作 | 按租户配置模块和命名空间权限，按目录或表细分授权。在操作审计和存储审计中筛选记录并导出当前页。 |
+| 检查数据文件 | [对象存储](docs/zh-CN/OBJECT-STORAGE.md#search)支持 S3、MinIO 和 GCS。预览 Parquet、Avro、ORC，按多个键搜索整个文件。 |
+| 调度 SQL 和 Spark 作业 | 在[项目与工作流](docs/zh-CN/WORKFLOWS.md#sql-tasks)中连接两类节点，配置 Cron、依赖、失败策略和补数。 |
+| 排查任务失败 | 从[作业详情](docs/zh-CN/UI.md#applications)查看资源历史、事件、Driver 和 Executor 日志，再进入 Spark UI。 |
+| 判断集群还能容纳多少作业 | 在[容量与效率](docs/zh-CN/UI.md#capacity)中对比固定池和弹性池，检查申请量、实测峰值和剩余容量。 |
+| 复用配置、追踪异常 | 管理[作业模板和告警规则](docs/zh-CN/TEMPLATES-AND-ALERTS.md)，按诊断指纹订阅故障。 |
+| 分配权限、追溯操作 | 从[租户权限](docs/zh-CN/WORKFLOWS.md#access)开始，再按表、视图或存储前缀授权。查看[操作审计](docs/zh-CN/UI.md#governance)。 |
 
-## 功能界面
+![工作流画布中，数据载入后并行执行 SQL 聚合与质量检查，再发布报表](docs/images/workflow-sql-1440.png)
 
-### 作业运维
+## 部署选择
 
-| 运行总览 | 作业详情与资源历史 |
+| 组件 | 部署条件 |
 | --- | --- |
-| ![运行总览](docs/images/overview-1440.png) | ![作业资源历史](docs/images/detail-1440.png) |
-
-### 工作流与自动化
-
-| 工作流与任务 | 定时调度 |
-| --- | --- |
-| ![工作流编辑器](docs/images/workflow-editor-1440.png) | ![定时任务配置](docs/images/workflow-schedule-1440.png) |
-
-### 配置与治理
-
-| 作业模板 | 操作审计 |
-| --- | --- |
-| ![作业模板](docs/images/templates-1440.png) | ![操作审计](docs/images/audit-1440.png) |
-
-更多作业、日志、提交、告警和执行历史界面见[界面导览](docs/zh-CN/UI.md)。
-
-### SQL 工作台
-
-![Polaris 表结构与 SQL 查询结果](docs/images/sql-workspace-1440.png)
-
-## 使用文档
-
-- [部署与配置](docs/zh-CN/DEPLOYMENT.md)：容器、Helm、认证、RBAC 与观测服务。
-- [模板与告警](docs/zh-CN/TEMPLATES-AND-ALERTS.md)：YAML 参数、版本管理和诊断规则。
-- [工作流与调度](docs/zh-CN/WORKFLOWS.md)：租户、任务依赖、Cron、补数和持久化。
-- [安全策略](docs/zh-CN/SECURITY.md)：漏洞报告与部署责任。
-- [对象存储](docs/zh-CN/OBJECT-STORAGE.md)：可选 S3/MinIO、GCS WIF 插件、目录权限与本地验证。
-- [SQL 工作台](docs/zh-CN/SQL.md)：Kyuubi、Polaris、MinIO、表授权与查询参数。
-- [API 与环境变量参考](docs/zh-CN/REFERENCE.md)：与源码自动核对的路由、变量和数据库清单。
-- [安全加固说明](docs/zh-CN/HARDENING.md)：1.5.3 变更、升级要求与部署边界。
-
-## 技术架构
-
-- **前端：** React、TypeScript、Vite、Ant Design、ECharts
-- **后端：** Go HTTP 服务与基于 PostgreSQL 的工作流调度器
-- **对象存储：** 可选无状态 Go 服务（8082），主后端通过 HMAC 签名网关访问，S3/MinIO 或 GCS WIF 凭证留在服务端
-- **集成：** Kubernetes Spark Operator API、Prometheus、Loki、PostgreSQL、可选 OIDC
-- **部署：** 非 root 容器、Nginx 同源 API 代理、Helm、最小范围 RBAC
-
-浏览器只访问同源 `/api`，Kubernetes、Prometheus、Loki、PostgreSQL 和 OIDC 凭证全部保留在服务端。
-
-## 本地开发
-
-需要 Node.js 22+ 和 npm：
-
-```bash
-npm ci
-npm run dev
-```
-
-本机 `npm run dev` 使用浏览器本地 Mock 数据和 Mock 登录；Helm 默认配置使用真实 API 与 PostgreSQL 登录。
-
-运行前端验证：
-
-```bash
-npm test
-npm run build
-```
-
-后端验证需要 Go 1.26.12 或更新版本：
-
-```bash
-cd backend
-go test ./...
-go vet ./...
-cd ../object-storage
-go test ./...
-go vet ./...
-cd ..
-npm run docs:check
-```
-
-## 容器镜像
-
-使用不含仓库前缀的名称构建：
-
-```bash
-export DOCKER_BUILDKIT=1
-docker build -t spark-control-center:1.8.0 .
-docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
-docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
-docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.8.0 .
-```
+| 控制台与后端 | 基础部署使用前端和后端镜像、PostgreSQL 14+ 及 Spark Operator。Prometheus 提供资源指标，Loki 提供持久化日志。支持本地账号和可选 OIDC。 |
+| 对象存储 | 启用 `objectStorage.enabled`。1.8.0 的主服务和预览解码器共用一个镜像，在同一 Pod 中运行。升级时需要同步更新 Chart 和镜像。 |
+| SQL 工作台 | 先启用对象存储，再开启 `sql.enabled`。使用独立的 Kyuubi、Polaris 和配套的 SQL Guard JAR。结果保存在授权存储桶的指定前缀。 |
 
 [1.8.0 发布包](https://github.com/ApolloMeridian/spark-control-center/releases/tag/v1.8.0)包含四个镜像 TAR、控制台与专用 Kyuubi 的 Helm Chart，以及独立的 SQL Guard JAR。基础部署只需前端和后端镜像。
 
@@ -156,6 +85,53 @@ helm upgrade --install spark-console ./spark-control-center-1.8.0.tgz \
 - 会话使用 HttpOnly/SameSite Cookie，状态变更接口执行同源校验。
 - OIDC 使用 Authorization Code Flow + PKCE，并校验 issuer、签名、audience、过期时间、state 和 nonce。
 - Spark 作业操作受命名空间限制。资源池统计会列出集群节点，默认还会列出所有 Pod 和节点指标。设置 `overview.resourcePools.includeAllPods: false` 可关闭后两项读取。
+
+## 本地开发
+
+需要 Node.js 22+ 和 npm：
+
+```bash
+npm ci
+npm run dev
+```
+
+本机 `npm run dev` 使用浏览器本地 Mock 数据和 Mock 登录；Helm 默认配置使用真实 API 与 PostgreSQL 登录。
+
+运行前端验证：
+
+```bash
+npm test
+npm run build
+```
+
+后端验证需要 Go 1.26.12 或更新版本：
+
+```bash
+cd backend
+go test ./...
+go vet ./...
+cd ../object-storage
+go test ./...
+go vet ./...
+cd ..
+npm run docs:check
+```
+
+## 容器镜像
+
+使用不含仓库前缀的名称构建：
+
+```bash
+export DOCKER_BUILDKIT=1
+docker build -t spark-control-center:1.8.0 .
+docker build -f backend/Dockerfile -t spark-control-center-backend:1.8.0 .
+docker build -f object-storage/Dockerfile -t spark-control-center-object-storage:1.8.0 .
+docker build -f sql-gateway/Dockerfile -t spark-control-center-sql:1.8.0 .
+```
+
+## 参考资料
+
+[API、环境变量与数据表](docs/zh-CN/REFERENCE.md) · [安全策略](docs/zh-CN/SECURITY.md) · [部署安全加固](docs/zh-CN/HARDENING.md)
 
 ## 许可证
 

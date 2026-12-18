@@ -2,6 +2,10 @@
 
 ## Templates
 
+Open **Templates** to find a reusable application by name and namespace. Use **Versions** to inspect a previous manifest before editing it.
+
+![Template library with its current version and actions](../images/templates-1440.png)
+
 Clone, retry, and template-save operations retain `apiVersion`, `kind`, `spec`, and the necessary metadata (`name`, `namespace`, custom labels and annotations). They discard runtime `status`, Kubernetes managed fields, ownership/finalizer metadata, the previous console submitter, and `kubectl.kubernetes.io/last-applied-configuration`.
 
 Saving a template from an application opens a cleaned YAML manifest. Existing JSON templates are converted when opened for editing and when rendered or copied. Saving creates a new version; old version snapshots remain unchanged.
@@ -34,6 +38,8 @@ spec:
 Define `name` and `image` as strings and `executorCount` as an integer. Entire-scalar integer/number/boolean placeholders retain their types after rendering; placeholders embedded in longer strings stay strings. Values are escaped as YAML data rather than inserted as YAML syntax. Define Spark configuration map values as strings when Spark requires string values. Rendered submissions still go through the existing Kubernetes dry-run and permission checks. Reference existing Kubernetes Secrets rather than embedding credentials.
 
 ## Diagnostic rules
+
+![Active failure, severity, affected SparkApplication and last observation](../images/alerts-1440.png)
 
 In Alert center → New rule, select **Diagnostic fingerprint**. Codes include `APPLICATION_FAILED`, `VOLUME_MOUNT`, `IMAGE_PULL`, `SCHEDULING`, `OOM`, `EXECUTOR_LOST`, and `RBAC`, along with codes already observed in your cluster. You can type future codes without upgrading the rule editor. A fingerprint card also has a shortcut to create a rule for its code and namespace.
 

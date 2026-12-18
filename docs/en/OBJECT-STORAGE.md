@@ -1,10 +1,13 @@
 # Object storage plugin
 
-An optional, independently deployed stateless service, not an embedded MinIO Console. It is disabled by default, creates no plugin resources when disabled and requires no storage credentials.
+Browse S3, MinIO and GCS from the console. The optional storage service runs independently. When disabled, the chart creates no storage resources and requires no storage credentials.
 
 ## Data preview and development actions
 
 Open a Parquet, Avro or ORC file with `read` permission. The plugin reads the selected object version into a time-limited decoder. Each replica handles one preview at a time, for files up to 16 MiB. Samples show at most 50 rows and 64 columns. Values are abbreviated for inspection. Highly compressed or complex files may exceed the decoder budget.
+
+<a id="search"></a>
+### Find several keys in one file
 
 Choose a column, enter one value per line and select **Search entire file** or press `Ctrl+Enter`. Matching defaults to exact, case-sensitive cell text. You can also choose a case-insensitive substring match. Leading and trailing whitespace, empty lines and duplicate entries are removed. Enter up to 20 values of at most 256 characters each. Selecting a known column reduces comparison work.
 
@@ -12,6 +15,13 @@ Choose a column, enter one value per line and select **Search entire file** or p
 - The first 50 matching rows in file order show the one-based row number and first matching column. Row data has a 384 KiB output budget. Counts continue to the end of the file after the display limit is reached.
 - Each explicit search rereads the previewed object version once for all values. One preview or search can run per replica. The decoder paces batch processing and has a six-second CPU budget per request and the request has a 25-second deadline. Timeouts, decoding failures and object changes leave matches unknown. Reset restores the original sample without another read.
 
+The file browser searches **names** in the current folder. To check data inside `orders.parquet`, open its preview and enter the customer IDs on separate lines. Choose **All columns** if you don't know the field, or select `customer_id` for a more specific match.
+
+![Five matches in 7,001 rows, with counts for each of three IDs](../images/storage-preview-1440.png)
+
+The scan found `C-1854` in three rows and `C-2710` in two. It finished all 7,001 rows without finding `C-9190`. Only a completed scan can establish that a key is missing. Filtering a page of [SQL results](SQL.md#run) checks a different set of rows.
+
+<a id="decoder"></a>
 ### Wide tables and decoder errors
 
 Parquet and ORC decode up to eight top-level columns at a time. Preview projects only the first 64 columns. Single-column searches scan the selected column first, then retrieve display columns for up to 50 matches from the same in-memory input. All-column searches merge matches within each Parquet row group or ORC stripe, counting a key only once per row across groups. Avro continues to read individual records.
@@ -93,7 +103,26 @@ kubectl -n spark-console create configmap spark-console-storage-wif \
 
 Replace project numbers, pool/provider and audiences. For impersonation use the officially generated service_account_impersonation_url and corresponding IAM. The projected JWT audience must be allowed by the provider; Keycloak login tokens are not KSA WIF tokens. Prefix policies narrow the storage identity's privileges; they do not replace bucket IAM.
 
+### Direct GKE KSA authorization
+
+With serviceAccount.create=true and an empty serviceAccount.name, the chart creates its dedicated KSA automatically. For release spark-console in namespace spark-console, its name is spark-console-spark-control-center-object-storage. No Google service-account impersonation annotation is required for the direct principal binding below. Enable WIF on the cluster and node pool, then grant bucket access:
+
+```bash
+gcloud storage buckets add-iam-policy-binding \
+  gs://<GCS_BUCKET> \
+  --role=roles/storage.objectUser \
+  --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/spark-console/sa/spark-console-spark-control-center-object-storage" \
+  --condition=None
+```
+
+Use the actual namespace/KSA if your release name differs. Repeat for each configured GCS bucket. IAM access and UI prefix grants are both required. With strict NetworkPolicy, GKE Dataplane V2 uses 169.254.169.254:80; other supported GKE setups use 169.254.169.252:988 (987 may also be needed). Follow the documentation for your GKE version rather than assuming an intranet port allowlist covers WIF.
+
+<a id="browse"></a>
 ## Browsing and authorization
+
+![Bucket browser with folders, data files and scripts](../images/object-storage-1440.png)
+
+The SQL gateway manages writes and cleanup under `<sql.results.prefix>pages/`. If you have the corresponding storage grants you can list, preview, download or copy those pages. Sibling directories such as `artifacts/` and `staging/` follow ordinary prefix permissions. [SQL table grants](SQL.md#grants) do not grant access to files.
 
 ### Search within a prefix
 
@@ -125,40 +154,11 @@ Filter by tenant ID, operator, action, result and time. JSON export contains the
 
 - Persisted actions: UPLOAD, DOWNLOAD, CREATE, EDIT, DELETE, COPY and POLICY_CHANGE. Downloads always create one record, updated after streaming (succeeded/failed indicates server transfer completion, not proof of local disk persistence). The old audit.downloads setting no longer disables auditing. Browsing/previews/parts are not logged. Each upload updates one pending/succeeded/failed/cancelled/unknown row.
 - The storage operations list shows administrators paginated records across tenants for buckets and prefixes they can list or read. Each row identifies the tenant at the time of the action. The API restricts other roles to their own records in their current tenant and applies the same storage permissions. Copy destinations outside the reader's scope are hidden. Core operation audit has its own tenant and namespace scope.
-- File bytes are never stored in PostgreSQL. Plugin tables share the core database. A different database credential may be supplied but must access local_users; a completely isolated identity-less database is not supported in this first version.
+- File bytes are never stored in PostgreSQL. Plugin tables share the core database. A different database credential may be supplied but must access local_users; both services rely on the same user identities.
 - Records default to 30-day retention, cleaned in batches of at most 1000 per minute. Core Spark/workflow audit tables and permission records are not purged. Database failure blocks new mutations. Interrupted external operations can remain pending/unknown; there is no cross-system atomic transaction.
 - Configure bucket lifecycle rules for abandoned S3 multipart uploads. Normal cancellation aborts them, but expired/lost tickets and crashes still need storage-side cleanup.
 - The plugin uses its own ClusterIP/KSA without Kubernetes RBAC, and a read-only root filesystem. The gateway and plugin share a signing Secret of at least 32 bytes. Rotation invalidates old page/upload tickets; finish or cancel uploads first.
-- NetworkPolicy is optional and disabled by default. It is not required merely because workloads share an intranet. Existing namespace/cluster policies still apply. When enabled, plugin ingress admits this release's backend and egress must permit DNS, PostgreSQL, storage and Google metadata/STS endpoints. Port-only rules are not destination allowlists; CNI enforcement is required. See the [Kubernetes NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/) and [GKE WIF network requirements](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy).
+- NetworkPolicy is optional and disabled by default. It is not required merely because workloads share an intranet. Existing namespace/cluster policies still apply. When enabled, plugin ingress admits this release's backend and, when enabled, SQL gateway and egress must permit DNS, PostgreSQL, storage and Google metadata/STS endpoints. Port-only rules are not destination allowlists; CNI enforcement is required. See the [Kubernetes NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/) and [GKE WIF network requirements](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy).
 - Nginx disables storage-path request/response buffering and limits each request to 17 MiB. Configure the external Ingress for at least that body size and sufficient timeouts. Transfers do not inherit the core JSON 15-second timeout.
 - All three storage overlays include ingress-nginx annotations for a 17m body limit, disabled buffering and 600-second timeouts. Adapt them for other controllers and synchronize them when changing the plugin timeout.
 - GOMEMLIMIT defaults to 180MiB, with a 256Mi container limit. Tune concurrency, part size and memory together. Plugin failures do not fail the core backend's readiness.
-
-## Local validation and deployment acceptance
-
-```bash
-npm install
-npm test
-npm run build
-node scripts/object-storage-local-test.mjs
-QA_VERSION=1.8.0 node scripts/container-object-storage-smoke.mjs
-node scripts/object-storage-helm-test.mjs
-```
-
-These scripts use isolated labeled PostgreSQL/MinIO containers, not a production cluster, and clean their own containers. Enable features.objectStorage=true in local browser config.js for Mock UI; Mock upload simulates text up to 1 MiB, while larger transfers need the plugin. Browser checks use `node scripts/visual-qa-object-storage.mjs` after starting `npm run dev -- --host 127.0.0.1`.
-
-Local passing tests are not real GCS WIF or production acceptance. Validate login/tenant mappings, CA/network/IAM, viewer and unauthorized paths, large-transfer memory, replacement recovery, save conflicts, retention and disabled-mode regression in your environment. Use an isolated bucket/prefix for destructive tests.
-
-### Direct GKE KSA authorization
-
-With serviceAccount.create=true and an empty serviceAccount.name, the chart creates its dedicated KSA automatically. For release spark-console in namespace spark-console, its name is spark-console-spark-control-center-object-storage. No Google service-account impersonation annotation is required for the direct principal binding below. Enable WIF on the cluster and node pool, then grant bucket access:
-
-```bash
-gcloud storage buckets add-iam-policy-binding \
-  gs://<GCS_BUCKET> \
-  --role=roles/storage.objectUser \
-  --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/spark-console/sa/spark-console-spark-control-center-object-storage" \
-  --condition=None
-```
-
-Use the actual namespace/KSA if your release name differs. Repeat for each configured GCS bucket. IAM access and UI prefix grants are both required. With strict NetworkPolicy, GKE Dataplane V2 uses 169.254.169.254:80; other supported GKE setups use 169.254.169.252:988 (987 may also be needed). Follow the documentation for your GKE version rather than assuming an intranet port allowlist covers WIF.
